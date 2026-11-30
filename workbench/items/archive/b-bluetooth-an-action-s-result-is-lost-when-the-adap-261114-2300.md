@@ -1,5 +1,7 @@
 # b-bluetooth-an-action-s-result-is-lost-when-the-adap-261114-2300 — bluetooth: an action's result is lost when the adapter is off
 
+Dropped: moved to light mode; the bug, its root cause and its check are in BACKLOG.md until the user has a device
+
 ## Why
 
 If Bluetooth is powered off while connect, pair, remove or disconnect runs, the
