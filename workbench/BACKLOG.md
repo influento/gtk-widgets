@@ -10,7 +10,17 @@
   redraw at its end shows only "Bluetooth is powered off" and has no status
   line: the result ("Connected", "Pairing failed", a bug line) goes to the old,
   removed label and nobody sees it. Found in gap 5 (types), left as it was
-  (2026-11-14).
+  (2026-11-14). Root cause: `_after_action()` rebuilds the popup, then writes
+  the result to `self._status`, a label that only the powered-on layout
+  creates. Check, agreed by the user on 2026-11-15 ("Agree") and not run yet:
+  the user clicks Connect on a paired device that is switched off or out of
+  range (bluetoothctl tries for up to 10 s) and, before the attempt ends,
+  turns Bluetooth off with the popup's power button. Once the attempt ends,
+  the popup shows "Bluetooth is powered off" and, below it, "Connection
+  failed". Waits for a device; the user, 2026-11-15: "lets postpone that when
+  I will have device to run". Was
+  b-bluetooth-an-action-s-result-is-lost-when-the-adap-261114-2300, dropped
+  for the move to light mode.
 - **translate: a closed popup leaves its claude request running.** Closed by
   the hotkey (`widget-toggle`'s SIGTERM) or by Esc while it works, ezpick's
   `claude -p` request keeps running to its end (up to its 30 s timeout), its
