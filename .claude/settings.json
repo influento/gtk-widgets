@@ -33,10 +33,8 @@
       "Bash(uv add *)",
       "Edit(/.claude/rules/workbench.md)",
       "Edit(/.claude/agents/wb-reviewer.md)",
-      "Edit(/.claude/agents/wb-judge.md)",
       "Edit(/.claude/agents/wb-worker.md)",
       "Edit(/.claude/hooks/workbench-review)",
-      "Edit(/.claude/agents/wb-tester.md)",
       "Bash(pip install *)"
     ],
     "ask": [
