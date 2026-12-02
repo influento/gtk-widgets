@@ -132,8 +132,17 @@ cycles() {
 }
 tests() {
   [ -d tests ] || { echo "no tests/ folder: no tests ran"; return 0; }
-  local args=(-c pytest.toml -q --no-header) g rc
+  local args=(-c pytest.toml -q --no-header) g rc f l files=() left=()
   for g in "${EXCLUDE[@]}"; do args+=(--ignore-glob "$g"); done
+  # The light run leaves out the test files of the types that light_skip
+  # names, each matched by its path and its dotted module path, the file and
+  # classname of pytest's xunit1 report (lib.sh, light_left_out).
+  if [ "$MODE" = "--local" ] && light_skipping; then
+    mapfile -t files < <(python3 py-gate/conf.py test-files)
+    mapfile -t left < <(for f in "${files[@]}"; do l=${f%.py}; printf '%s\t%s\n' "$f" "${l//\//.}"; done | light_left_out)
+    for l in "${left[@]}"; do l=${l#*$'\t'}; args+=(--ignore="${l%%$'\t'*}"); done
+    light_note py-gate "${left[@]}"
+  fi
   [ -z "${WORKSHOP_TEST_REPORTS:-}" ] || args+=(--junit-xml="$WORKSHOP_TEST_REPORTS/py-gate.xml" -o junit_family=xunit1)
   # pytest runs one test at a time: test_workers has nothing to bound.
   test_locked py-gate "$MODE" "${UV[@]}" pytest "${args[@]}"; rc=$?
@@ -141,6 +150,8 @@ tests() {
   # 5: no test collected. With test files in tests/, a conftest or a marker hid them.
   if [ "$rc" -eq 5 ]; then
     [ -n "$(python3 py-gate/conf.py test-files)" ] || return 0
+    # The light run left out every test file: nothing was hidden.
+    [ ${#left[@]} -eq 0 ] || [ ${#left[@]} -lt ${#files[@]} ] || return 0
     echo "pytest collected no test, though tests/ holds test files: something in a conftest.py hides them. Remove it; leave a path out with exclude in .claude/workshop.conf, which the user decides"
   fi
   return "$rc"
