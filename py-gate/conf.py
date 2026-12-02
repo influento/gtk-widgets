@@ -83,6 +83,13 @@ def pyright_paths(root: Path) -> list[str]:
     return present if present != paths else []
 
 
+def test_files(root: Path) -> list[str]:
+    """pytest's test files under tests/, by pytest's default names, that no exclude glob covers."""
+    found = exclude(root)
+    named = (p.relative_to(root) for p in sorted((root / "tests").rglob("*.py")) if p.name.startswith("test_") or p.name.endswith("_test.py"))
+    return [p.as_posix() for p in named if not any(fnmatch.fnmatch(p.as_posix(), g) for g in found)]
+
+
 def requirement_name(spec: str) -> str:
     """A requirement's name, normalized as PEP 503 compares names: `Left_Pad>=1` and `left-pad` are one."""
     m = re.match(r"[A-Za-z0-9._-]*", spec.strip())
@@ -148,8 +155,5 @@ if __name__ == "__main__":
         if v:
             print(v)
     elif sys.argv[1:] == ["test-files"]:
-        globs = exclude(Path())
-        for p in sorted(Path("tests").rglob("*.py")):
-            named = p.name.startswith("test_") or p.name.endswith("_test.py")
-            if named and not any(fnmatch.fnmatch(p.as_posix(), g) for g in globs):
-                print(p)
+        for p in test_files(Path()):
+            print(p)

@@ -2,10 +2,10 @@
 # shellcheck disable=SC2329  # fmt, deps, cycles and tests are called through run
 # py-gate: lint, format, types, the gate's own rules, dependencies, import
 # cycles, tests. Modes: none (the whole project), --local (what the Stop hook
-# runs: format on the branch's changed files), --fix (ruff's fixes and the
-# formatter, nothing else), --legacy (the files that fail lint, format, types
-# or the gate's own rules, for install's py-gate-legacy.txt). Every tool runs
-# even when another fails.
+# runs: format on the branch's changed files, and the tests the change
+# reaches), --fix (ruff's fixes and the formatter, nothing else), --legacy
+# (the files that fail lint, format, types or the gate's own rules, for
+# install's py-gate-legacy.txt). Every tool runs even when another fails.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
 # HEAD as this run starts, for record_green (lib.sh).
@@ -58,6 +58,10 @@ if [ "$MODE" = "--fix" ]; then
 fi
 
 FILES=(.)
+# The files whose change runs the project-wide checks with no Python file
+# changed, and runs every test.
+CONFIG='^(pyproject\.toml|uv\.lock|\.python-version|ruff\.toml|pyrightconfig\.json|pytest\.toml|py-gate/.*|py-gate-legacy\.txt|\.claude/workshop\.conf)$'
+CHANGED=()
 if [ "$MODE" = "--local" ]; then
   XPATH=()
   for g in "${EXCLUDE[@]}"; do XPATH+=(":(exclude,glob)$g"); done
@@ -69,7 +73,7 @@ if [ "$MODE" = "--local" ]; then
   for f in "${CHANGED[@]}"; do [[ "$f" =~ \.pyi?$ && -e "$f" ]] && FILES+=("$f"); done
   if [ ${#FILES[@]} -eq 0 ]; then
     printf '%s\n' "${CHANGED[@]}" \
-      | grep -qE '\.pyi?$|^(pyproject\.toml|uv\.lock|\.python-version|ruff\.toml|pyrightconfig\.json|pytest\.toml|py-gate/.*|py-gate-legacy\.txt|\.claude/workshop\.conf)$' \
+      | grep -qE "\.pyi?\$|$CONFIG" \
       || { echo "no Python or config changes"; record_green py-gate "$SEEN"; exit 0; }
     echo "== no changed Python files; project-wide checks only =="
   fi
@@ -130,18 +134,45 @@ cycles() {
   rm -f "$ini"
   return "$rc"
 }
+# reached: the test files the change reaches, from the import graph
+# (reached.py); fails when every test runs: before the first commit, after a
+# change to a config file, or when the graph cannot be built.
+reached() {
+  local f
+  [ -n "$SEEN" ] || return 1
+  for f in "${CHANGED[@]}"; do [[ ! "$f" =~ $CONFIG ]] || return 1; done
+  printf '%s\n' "${CHANGED[@]}" | "${UV[@]}" python py-gate/scripts/reached.py
+}
 tests() {
   [ -d tests ] || { echo "no tests/ folder: no tests ran"; return 0; }
-  local args=(-c pytest.toml -q --no-header) g rc f l files=() left=()
+  local args=(-c pytest.toml -q --no-header) g rc f l out files=() left=() run=() all=1
   for g in "${EXCLUDE[@]}"; do args+=(--ignore-glob "$g"); done
-  # The light run leaves out the test files of the types that light_skip
-  # names, each matched by its path and its dotted module path, the file and
-  # classname of pytest's xunit1 report (lib.sh, light_left_out).
-  if [ "$MODE" = "--local" ] && light_skipping; then
-    mapfile -t files < <(python3 py-gate/conf.py test-files)
-    mapfile -t left < <(for f in "${files[@]}"; do l=${f%.py}; printf '%s\t%s\n' "$f" "${l//\//.}"; done | light_left_out)
-    for l in "${left[@]}"; do l=${l#*$'\t'}; args+=(--ignore="${l%%$'\t'*}"); done
-    light_note py-gate "${left[@]}"
+  if [ "$MODE" = "--local" ]; then
+    # The light run runs the test files the change reaches, named to pytest,
+    # as vitest's --changed; a change it cannot follow runs every test.
+    if out=$(reached); then
+      all=0; mapfile -t files < <(printf '%s' "$out")
+    elif light_skipping; then
+      mapfile -t files < <(python3 py-gate/conf.py test-files)
+    fi
+    # It leaves out the test files of the types that light_skip names, each
+    # matched by its path and its dotted module path, the file and classname
+    # of pytest's xunit1 report (lib.sh, light_left_out).
+    if light_skipping; then
+      mapfile -t left < <(for f in "${files[@]}"; do l=${f%.py}; printf '%s\t%s\n' "$f" "${l//\//.}"; done | light_left_out)
+      light_note py-gate "${left[@]}"
+    fi
+    if [ "$all" -eq 0 ]; then
+      for f in "${files[@]}"; do
+        for l in "${left[@]}"; do l=${l#*$'\t'}; [ "${l%%$'\t'*}" != "$f" ] || continue 2; done
+        run+=("$f")
+      done
+      # Nothing reached, or only left-out types: no test runs, and none fails.
+      [ ${#run[@]} -gt 0 ] || return 0
+      args+=("${run[@]}")
+    else
+      for l in "${left[@]}"; do l=${l#*$'\t'}; args+=(--ignore="${l%%$'\t'*}"); done
+    fi
   fi
   [ -z "${WORKSHOP_TEST_REPORTS:-}" ] || args+=(--junit-xml="$WORKSHOP_TEST_REPORTS/py-gate.xml" -o junit_family=xunit1)
   # pytest runs one test at a time: test_workers has nothing to bound.
