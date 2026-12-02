@@ -494,9 +494,7 @@ def ruff_config() -> list[str]:
 
 
 def legacy_list() -> list[str]:
-    """py-gate-legacy.txt only gets shorter: the lines of scripts/legacy-list.py, a copy of the workshop's
-    ecosystems/shared/legacy-list.py, which ts-gate and go-gate run too. Without the list there is nothing to
-    check."""
+    """py-gate-legacy.txt only gets shorter: the lines of scripts/legacy-list.py."""
     if not Path(LEGACY).is_file():
         return []
     script = Path(__file__).parent / "scripts" / "legacy-list.py"

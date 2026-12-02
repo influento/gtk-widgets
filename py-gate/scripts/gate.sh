@@ -8,8 +8,7 @@
 # even when another fails.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
-# HEAD as this run sees it: a passing run records it, and on the default branch
-# the next --local diffs from it (lib.sh, local_base).
+# HEAD as this run starts, for record_green (lib.sh).
 SEEN=$(git rev-parse -q --verify HEAD 2>/dev/null)
 # uv ignores an activated environment with a warning, and an absolute
 # UV_PROJECT_ENVIRONMENT would share one between worktrees.
@@ -31,10 +30,7 @@ RUFF_X=(); [ ${#EXCLUDE[@]} -eq 0 ] || RUFF_X=(--extend-exclude "$(IFS=,; echo "
 # Python: it then flags 3.14's lazy annotations (TC004) and misses UP040.
 TARGET=$(python3 py-gate/conf.py target-version)
 [ -z "$TARGET" ] || RUFF_X+=(--target-version "$TARGET")
-# The files py-gate-legacy.txt lists failed the gate when it came into the
-# project. Until their line is deleted, ruff and the format check skip them,
-# basedpyright and check.py drop their findings, and only pytest, deptry and
-# import-linter report what is in them.
+# The legacy files: only pytest, deptry and import-linter report what is in them.
 mapfile -t LEGACY < <(python3 py-gate/conf.py legacy)
 [ ${#LEGACY[@]} -eq 0 ] || RUFF_X+=(--config "$(python3 py-gate/conf.py ruff-legacy)")
 
@@ -138,14 +134,11 @@ tests() {
   [ -d tests ] || { echo "no tests/ folder: no tests ran"; return 0; }
   local args=(-c pytest.toml -q --no-header) g rc
   for g in "${EXCLUDE[@]}"; do args+=(--ignore-glob "$g"); done
-  # Workbench asks for each test's run time when it runs the project's checks.
   [ -z "${WORKSHOP_TEST_REPORTS:-}" ] || args+=(--junit-xml="$WORKSHOP_TEST_REPORTS/py-gate.xml" -o junit_family=xunit1)
   # pytest runs one test at a time: test_workers has nothing to bound.
   test_locked py-gate "$MODE" "${UV[@]}" pytest "${args[@]}"; rc=$?
   [ "$rc" -ne "$TEST_LOCK_TIMED_OUT" ] || return 1
-  # 5: no test collected, as vitest's --passWithNoTests. Unless tests/ holds
-  # test files: then a conftest or a marker hid them, and vitest's equal
-  # sits in its guarded config, where pytest's is project code.
+  # 5: no test collected. With test files in tests/, a conftest or a marker hid them.
   if [ "$rc" -eq 5 ]; then
     [ -n "$(python3 py-gate/conf.py test-files)" ] || return 0
     echo "pytest collected no test, though tests/ holds test files: something in a conftest.py hides them. Remove it; leave a path out with exclude in .claude/workshop.conf, which the user decides"
