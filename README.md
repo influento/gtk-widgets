@@ -215,8 +215,13 @@ waits up to 2 s for `cliphist` to have stored the GIF). `--dir` defaults to
 checkout runs it again (the command is printed). Needs `wf-recorder`, `ffmpeg`, `notify-send` and, for
 `--copy`, `wl-clipboard` and `cliphist`. Rotated or flipped outputs aren't supported.
 
+`capture gif --gif-only` records the same way but keeps only the GIF, as
+`DIR/recording-%Y%m%d-%H%M%S.gif`: no folder, sheets or frames. It prints that path, and
+`--copy` puts it on the clipboard. Any `capture gif` stops it.
+
 ```
-bindsym $mod+Shift+g exec capture gif --dir ~/pictures/recordings --copy
+bindsym $mod+g exec capture gif --dir ~/pictures/recordings --copy
+bindsym $mod+Shift+g exec capture gif --gif-only --dir ~/pictures/recordings --copy
 bindsym $mod+Ctrl+g exec capture gif --cancel
 ```
 

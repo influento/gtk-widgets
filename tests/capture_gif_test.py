@@ -3,7 +3,7 @@
 A drag picks the region (a wlr virtual pointer, one connection per drag:
 headless Sway has no pointer of its own), a second `capture gif` stops the
 recording, as the hotkey does, and the first must then print its folder
-with the GIF and a sheet in it. A hang anywhere (9384d52's sheets step) runs
+with the GIF and a sheet in it (with --gif-only: the GIF alone, no folder). A hang anywhere (9384d52's sheets step) runs
 into the timeout and fails the test.
 
   uv run pytest -c pytest.toml tests/capture_gif_test.py
@@ -77,7 +77,9 @@ def drag(start: tuple[int, int], end: tuple[int, int]) -> None:
         conn.close()
 
 
-def test_gif_records_and_makes_sheets(tmp_path: Path) -> None:
+def record_and_stop(tmp_path: Path, *flags: str) -> tuple[Path, Path]:
+    """Run `capture gif *flags --dir out`, drag, stop it; returns the printed
+    path and out."""
     runtime = tmp_path / "runtime"  # lock and pid files, away from the user's
     runtime.mkdir(mode=0o700)
     env = {
@@ -89,7 +91,7 @@ def test_gif_records_and_makes_sheets(tmp_path: Path) -> None:
     _ = capture.write_text(LAUNCHER, encoding="utf-8")
     out = tmp_path / "out"
     rec = subprocess.Popen(
-        [sys.executable, str(capture), "gif", "--dir", str(out)],
+        [sys.executable, str(capture), "gif", *flags, "--dir", str(out)],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -129,7 +131,20 @@ def test_gif_records_and_makes_sheets(tmp_path: Path) -> None:
             _ = rec.communicate()
 
     assert rec.returncode == 0, stderr
-    folder = Path(stdout.strip())
+    return Path(stdout.strip()), out
+
+
+def test_gif_records_and_makes_sheets(tmp_path: Path) -> None:
+    folder, out = record_and_stop(tmp_path)
     assert folder.parent == out
     assert (folder / "recording.gif").stat().st_size > 0
     assert (folder / "sheet.png").stat().st_size > 0
+
+
+def test_gif_only_writes_one_gif(tmp_path: Path) -> None:
+    gif, out = record_and_stop(tmp_path, "--gif-only")
+    assert gif.parent == out
+    assert gif.name.startswith("recording-")
+    assert gif.suffix == ".gif"
+    assert gif.stat().st_size > 0
+    assert list(out.iterdir()) == [gif]  # no folder, sheets or raw.mkv left

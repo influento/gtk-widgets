@@ -21,6 +21,10 @@
         soon as it is written, then of the sheets (one list), so the sheets
         are on top and the GIF is next in the history. Exit codes as for
         region. DIR defaults to $XDG_PICTURES_DIR/recordings.
+  capture gif --gif-only [--dir DIR] [--copy]
+        the same recording, but only the GIF: DIR/recording-%Y%m%d-%H%M%S.gif,
+        no folder, sheets or frames; its path is printed and, with --copy, put
+        on the clipboard. Any `capture gif` stops it.
   capture gif --cancel
         stop a recording and throw it away (exit 1 with none going).
 
@@ -50,7 +54,10 @@ from gtk_widgets.widgets.capture import process, record, screencopy, swayipc
 from gtk_widgets.widgets.capture.geometry import Rect
 from gtk_widgets.widgets.capture.parse import Output
 
-USAGE = "usage: capture region [--dir DIR] [--copy]\n       capture gif [--dir DIR] [--copy] | --cancel"
+USAGE = (
+    "usage: capture region [--dir DIR] [--copy]\n"
+    "       capture gif [--gif-only] [--dir DIR] [--copy] | --cancel"
+)
 EXIT_CANCELLED = 1  # also: another capture is open
 EXIT_ERROR = 2
 _PRELOAD = "libgtk4-layer-shell.so.0"
@@ -71,6 +78,7 @@ class Args(NamedTuple):
     directory: str | None
     copy: bool
     cancel: bool
+    gif_only: bool = False
 
 
 def usage() -> NoReturn:
@@ -89,7 +97,7 @@ def parse_args(argv: list[str]) -> Args:
             mode = given
         case _:
             usage()
-    directory, copy, cancel = None, False, False
+    directory, copy, cancel, gif_only = None, False, False, False
     while args:
         arg = args.pop(0)
         if arg == "--dir" and args:
@@ -100,11 +108,13 @@ def parse_args(argv: list[str]) -> Args:
             copy = True
         elif arg == "--cancel" and mode == "gif":
             cancel = True
+        elif arg == "--gif-only" and mode == "gif":
+            gif_only = True
         else:
             usage()
-    if directory == "" or (cancel and (directory is not None or copy)):
+    if directory == "" or (cancel and (directory is not None or copy or gif_only)):
         usage()
-    return Args(mode, directory, copy, cancel)
+    return Args(mode, directory, copy, cancel, gif_only)
 
 
 def _expand(path: str) -> str:
@@ -336,7 +346,9 @@ def main_region(*, directory: str | None, copy: bool) -> int:
     return 0
 
 
-def main_gif(*, directory: str | None, copy: bool, cancel: bool) -> int:
+def main_gif(
+    *, directory: str | None, copy: bool, cancel: bool, gif_only: bool = False
+) -> int:
     lock = take_lock()
     if lock is None:
         return signal_recorder(cancel=cancel)
@@ -345,10 +357,10 @@ def main_gif(*, directory: str | None, copy: bool, cancel: bool) -> int:
     missing = [tool for tool in _GIF_TOOLS if not shutil.which(tool)]
     if missing:
         return fail(f"gif needs {', '.join(missing)}")
-    return _gif(directory=directory, copy=copy)
+    return _gif(directory=directory, copy=copy, gif_only=gif_only)
 
 
-def _gif(*, directory: str | None, copy: bool) -> int:
+def _gif(*, directory: str | None, copy: bool, gif_only: bool) -> int:
     try:
         frames = screencopy.capture_outputs()
     except (screencopy.CaptureError, OSError) as e:
@@ -399,7 +411,7 @@ def _gif(*, directory: str | None, copy: bool) -> int:
             name, (out.rect[0], out.rect[1]), plan, str(folder / process.RAW)
         )
     )
-    return _record_gif(rec, run, folder, out.scale, copy=copy)
+    return _record_gif(rec, run, folder, out.scale, copy=copy, gif_only=gif_only)
 
 
 def _gif_target(
@@ -434,6 +446,7 @@ def _record_gif(
     scale: float,
     *,
     copy: bool,
+    gif_only: bool = False,
 ) -> int:
     try:
         rec.start()
@@ -455,6 +468,8 @@ def _record_gif(
         shutil.rmtree(folder, ignore_errors=True)
         log = rec.output().strip().splitlines()[-_LOG_LINES:]
         return fail("wf-recorder stopped by itself: " + " / ".join(log))
+    if gif_only:
+        return _process_gif_only(rec, folder, scale, copy=copy)
     return _process_gif(rec, folder, scale, copy=copy)
 
 
@@ -462,7 +477,7 @@ def _process_gif(
     rec: record.Recorder, folder: Path, scale: float, *, copy: bool
 ) -> int:
     """The GIF first, on the clipboard as soon as it is written; then the sheets."""
-    retry = f"PYTHONPATH={SRC} python3 -m {process.__name__} {folder} {scale}"
+    retry = _retry(folder, scale)
     try:
         _check_region(rec)
         gif = process.make_gif(str(folder))
@@ -485,6 +500,36 @@ def _process_gif(
     return 0
 
 
+def _process_gif_only(
+    rec: record.Recorder, folder: Path, scale: float, *, copy: bool
+) -> int:
+    """Only the GIF, moved out of the folder to recording-STAMP.gif beside
+    it; the folder (raw.mkv) then goes."""
+    try:
+        _check_region(rec)
+        gif = Path(process.make_gif(str(folder)))
+        stamp = folder.name.removeprefix("recording-")
+        path = free_path(folder.parent, stamp, "recording", ".gif")
+        gif.replace(path)
+    except (process.ProcessError, OSError) as e:
+        notify("Recording failed", str(e), "critical")
+        fail(e)
+        return fail(
+            f"the recording is kept in {folder}; retry with {_retry(folder, scale)}"
+        )
+    shutil.rmtree(folder, ignore_errors=True)
+    print(path, flush=True)
+    if copy and copy_uri(path):
+        notify("Recording ready", "GIF copied")
+    else:
+        notify("Recording ready", f"GIF in {path}")
+    return 0
+
+
+def _retry(folder: Path, scale: float) -> str:
+    return f"PYTHONPATH={SRC} python3 -m {process.__name__} {folder} {scale}"
+
+
 def _check_region(rec: record.Recorder) -> None:
     """Raise ProcessError when wf-recorder found the region invalid (it then
     records the whole output)."""
@@ -496,7 +541,12 @@ def _check_region(rec: record.Recorder) -> None:
 def _main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.mode == "gif":
-        return main_gif(directory=args.directory, copy=args.copy, cancel=args.cancel)
+        return main_gif(
+            directory=args.directory,
+            copy=args.copy,
+            cancel=args.cancel,
+            gif_only=args.gif_only,
+        )
     return main_region(directory=args.directory, copy=args.copy)
 
 
