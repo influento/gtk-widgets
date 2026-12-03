@@ -219,6 +219,11 @@ checkout runs it again (the command is printed). Needs `wf-recorder`, `ffmpeg`, 
 `DIR/recording-%Y%m%d-%H%M%S.gif`: no folder, sheets or frames. It prints that path, and
 `--copy` puts it on the clipboard. Any `capture gif` stops it.
 
+On the stop, with or without `--gif-only`, a `launcher --dmenu` menu picks the GIF's size:
+as recorded, at most 1280 px at 15 fps, or at most 960 px at 12 fps (the long edge; a
+smaller region keeps its size and only drops frames). Esc keeps it as recorded. The
+sheets and `frames/` are always made from the full recording.
+
 ```
 bindsym $mod+g exec capture gif --dir ~/pictures/recordings --copy
 bindsym $mod+Shift+g exec capture gif --gif-only --dir ~/pictures/recordings --copy

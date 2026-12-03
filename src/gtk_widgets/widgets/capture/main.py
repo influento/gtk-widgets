@@ -13,7 +13,8 @@
   capture gif [--dir DIR] [--copy]
         pick a region, window or output the same way, record it (30 fps, 60 s at most) until
         `capture gif` runs again, then write DIR/recording-%Y%m%d-%H%M%S/
-        with recording.gif (every frame), then sheet.png (the frames that
+        with recording.gif (every frame, at the size picked on the stop, see
+        below), then sheet.png (the frames that
         show something new, tiled and labelled, for an AI; sheet-1.png,
         sheet-2.png, ... when they need several) and frames/ (those frames at
         full size), print the folder's path and send a notification. --copy
@@ -25,6 +26,10 @@
         the same recording, but only the GIF: DIR/recording-%Y%m%d-%H%M%S.gif,
         no folder, sheets or frames; its path is printed and, with --copy, put
         on the clipboard. Any `capture gif` stops it.
+        On the stop, with or without --gif-only, a `launcher --dmenu` picks
+        the GIF's size: as recorded, or smaller and at a lower frame rate
+        (process.GIF_LIMITS); Esc, or no launcher, keeps it as recorded. The
+        sheets and frames are always made from the full recording.
   capture gif --cancel
         stop a recording and throw it away (exit 1 with none going).
 
@@ -69,6 +74,7 @@ _CLIPHIST_WAIT_S = 2  # for cliphist to store the GIF before the sheets
 _CLIPHIST_POLL_S = 0.05
 _LOG_LINES = 5  # of wf-recorder's log, when it stopped by itself
 _GIF_TOOLS = ("wf-recorder", "ffmpeg", "ffprobe")
+_PICK_PROMPT = "GIF size"
 
 type Mode = Literal["region", "gif"]
 
@@ -480,7 +486,7 @@ def _process_gif(
     retry = _retry(folder, scale)
     try:
         _check_region(rec)
-        gif = process.make_gif(str(folder))
+        gif = process.make_gif(str(folder), _pick_size(folder))
         before = copy_gif(Path(gif)) if copy else None
         result = process.make_sheets(str(folder), scale)
     except (process.ProcessError, OSError) as e:
@@ -507,7 +513,7 @@ def _process_gif_only(
     it; the folder (raw.mkv) then goes."""
     try:
         _check_region(rec)
-        gif = Path(process.make_gif(str(folder)))
+        gif = Path(process.make_gif(str(folder), _pick_size(folder)))
         stamp = folder.name.removeprefix("recording-")
         path = free_path(folder.parent, stamp, "recording", ".gif")
         gif.replace(path)
@@ -524,6 +530,39 @@ def _process_gif_only(
     else:
         notify("Recording ready", f"GIF in {path}")
     return 0
+
+
+def gif_size_row(size: process.GifSize, *, first: bool) -> str:
+    row = f"{size.width}\u00d7{size.height} \u00b7 {size.fps} fps"
+    return f"As recorded \u00b7 {row}" if first else row
+
+
+def pick_gif_size(sizes: list[process.GifSize]) -> process.GifSize | None:
+    """The size the user picks in `launcher --dmenu`, or None (as recorded)
+    for the first row, Esc, one size only, or no launcher."""
+    if len(sizes) < 2:
+        return None
+    rows = {gif_size_row(s, first=i == 0): s for i, s in enumerate(sizes)}
+    try:
+        r = subprocess.run(
+            ["launcher", "--dmenu", "--prompt", _PICK_PROMPT],
+            input="\n".join(rows) + "\n",
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as e:
+        print(
+            f"capture: no size picker, keeping the GIF as recorded: {e}",
+            file=sys.stderr,
+        )
+        return None
+    picked = rows.get(r.stdout.rstrip("\n"))
+    return None if picked is None or picked == sizes[0] else picked
+
+
+def _pick_size(folder: Path) -> process.GifSize | None:
+    return pick_gif_size(process.gif_sizes(process.raw_size(str(folder))))
 
 
 def _retry(folder: Path, scale: float) -> str:

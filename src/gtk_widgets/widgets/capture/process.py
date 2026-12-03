@@ -41,6 +41,7 @@ from typing import IO, NamedTuple
 
 from gtk_widgets.lib import theme
 from gtk_widgets.lib.parse import ParseError
+from gtk_widgets.widgets.capture import record
 from gtk_widgets.widgets.capture.parse import (
     framemd5_pts,
     framemd5_tb,
@@ -89,6 +90,37 @@ _QUARTER = 4  # the Picker's frames: a quarter of the width and of the height
 _FRAME_QUEUE = 32  # quarter-size frames read ahead of the Picker
 _OUTLINE = 2  # px a tile's outline adds to its width and height
 _NO_SCALE = 1.0
+
+
+class GifSize(NamedTuple):
+    """A GIF made smaller than the recording: this size, at most this frame rate."""
+
+    width: int
+    height: int
+    fps: int
+
+
+# The smaller GIFs `capture gif --gif-only` offers: long edge at most, frame rate
+GIF_LIMITS = ((1280, 15), (960, 12))
+
+
+def gif_sizes(size: tuple[int, int]) -> list[GifSize]:
+    """The GIFs a recording of this size can be made as: as recorded first,
+    then each of GIF_LIMITS (shrunk, keeping the shape, only when it is
+    bigger), without repeats."""
+    w, h = size
+    sizes = [GifSize(w, h, record.FPS)]
+    for edge, fps in GIF_LIMITS:
+        ratio = min(1.0, edge / max(w, h))
+        smaller = GifSize(max(1, round(w * ratio)), max(1, round(h * ratio)), fps)
+        if smaller not in sizes:
+            sizes.append(smaller)
+    return sizes
+
+
+def raw_size(folder: str) -> tuple[int, int]:
+    """The size of folder/raw.mkv. Raises ProcessError."""
+    return _size(_raw(absolute(folder)))
 
 
 class ProcessError(Exception):
@@ -397,10 +429,16 @@ def process(
     return make_sheets(folder, scale, colors)
 
 
-def make_gif(folder: str) -> str:
+def make_gif(folder: str, size: GifSize | None = None) -> str:
     """Turn folder/raw.mkv into folder/recording.gif (every frame, exact
-    duplicates merged). Returns its path. Raises ProcessError."""
+    duplicates merged; with size, shrunk to it and at its frame rate).
+    Returns its path. Raises ProcessError."""
     where = absolute(folder)
+    shrink = (
+        f"fps={size.fps},scale={size.width}:{size.height}:flags=area,"
+        if size is not None
+        else ""
+    )
     raw = _raw(where)
     _clean(where, sheets=False)
     t0, end = _span(raw)
@@ -412,7 +450,7 @@ def make_gif(folder: str) -> str:
                 "-i",
                 raw,
                 "-vf",
-                f"{EXACT},palettegen=stats_mode=diff",
+                f"{shrink}{EXACT},palettegen=stats_mode=diff",
                 *_BITEXACT,
                 "-frames:v",
                 "1",
@@ -429,7 +467,8 @@ def make_gif(folder: str) -> str:
                 "-i",
                 str(palette),
                 "-filter_complex",
-                f"[0:v]{EXACT}[g];[g][1:v]paletteuse=dither={DITHER}:diff_mode=rectangle",
+                f"[0:v]{shrink}{EXACT}[g];"
+                f"[g][1:v]paletteuse=dither={DITHER}:diff_mode=rectangle",
                 "-fps_mode",
                 "passthrough",
                 "-loop",
