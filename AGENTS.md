@@ -198,7 +198,7 @@ Defined in `themes/catppuccin-mocha.json`:
 
 ```
 gtk-widgets/
-├── CLAUDE.md
+├── AGENTS.md
 ├── README.md
 ├── pyproject.toml         # [project.scripts]: the installed commands
 ├── install.sh             # Writes command launchers + links bash status scripts into ~/.local/bin (removes those of commands gone); installs root helpers, polkit rules, proxy unit (sudo)
