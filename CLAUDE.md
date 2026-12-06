@@ -398,8 +398,14 @@ dropdown override), **Fix English** (corrected text plus a list of changes) and
   (proxies, app rules, default exit, kill switch), validates it and builds the config itself;
   the config (with the passwords) is root:sing-box 0640 in `/etc/gtk-widgets/proxy/`. The
   popup's copy, with the passwords its checks need, is `~/.config/gtk-widgets/network-proxy.json` (0600)
-- Rules match `process_name` = basename of `/proc/<pid>/exe` (not comm): `Telegram`,
-  `steamwebhelper`. LAN/private ranges always go direct; the proxy servers themselves too
+- A rule's app is an executable name (`process_name` = basename of `/proc/<pid>/exe`, not
+  comm: `Telegram`, `steamwebhelper`), an absolute path (`process_path`) or a folder ending
+  in `/` (`process_path_regex`, every executable under it: `~/.cache/shardx-engines/`
+  survives an engine update; `~` is expanded by the popup, the helper takes only absolute
+  paths). First match wins: paths, then folders (deeper first), then names, so a path
+  splits one name (Google Chrome vs ShardX, both `chrome`). Add app filters running
+  programs by name and path; a pick whose path holds a version folder (`158.0.8127.88`)
+  becomes a rule for the folder above it, else a shared name gives its path, else the name. LAN/private ranges always go direct; the proxy servers themselves too
 - DNS: systemd-resolved makes every lookup come from `systemd-resolved`, so DNS rules per app
   cannot work. All A/AAAA queries get fake IPs (198.18.0.0/15, fc00::/18); a connection to one
   carries its domain again, so a SOCKS outbound resolves at the proxy's exit and direct ones via

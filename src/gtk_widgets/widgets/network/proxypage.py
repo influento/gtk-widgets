@@ -1,11 +1,14 @@
 """Proxy rules page: SOCKS5 proxies (paste to import, check, Block QUIC,
-delete), per-app rules (running-process picker or manual name) whose exits are
+delete), per-app rules (running-process picker, or a typed name, path or
+folder) whose exits are
 direct, a proxy or a WireGuard profile, the exit for everything else and the
 kill switch. Edits save to the state file at once;
 while Proxy rules is on, an Apply bar restarts sing-box with them."""
 
+import os
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Literal, Protocol, override
 
 from gi.repository import GLib, Pango
@@ -34,6 +37,7 @@ type CheckState = Check | Literal["running"] | None
 type Exits = list[tuple[str, str]]  # [(exit, label)] for an exit dropdown
 MAX_SHOWN_ERRORS = 5  # pasted lines whose errors the form lists
 MAX_APP_NAME_BYTES = 255  # a file name's limit
+MAX_PATH_BYTES = 4096  # PATH_MAX
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -49,6 +53,10 @@ class ProxyHost(Protocol):
     def queue_sync(self) -> None: ...
 
     def vpn_names(self) -> dict[str, str]: ...
+
+    def save_proxy_state(self) -> None:
+        """Raises OSError when the state file can't be written."""
+        ...
 
     def apply_proxy(self, on_done: Callable[[str | None], None]) -> None: ...
 
@@ -205,7 +213,9 @@ class RuleRow(KeyedRow[tuple[str, Exits, str | None]]):
         super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.add_css_class("net-row")
         self.page, self.app = page, app
-        self.name = label(app, "net-row-title", hexpand=True, ellipsize=True)
+        self.name = label(
+            px.rule_title(app), "net-row-title", hexpand=True, ellipsize=True
+        )
         self.append(self.name)
         self.exit: Choice[str] | None = None
         self.box = hbox(0)
@@ -223,7 +233,9 @@ class RuleRow(KeyedRow[tuple[str, Exits, str | None]]):
     @override
     def update(self, data: tuple[str, Exits, str | None]) -> None:
         exit_, options, path = data
-        self.name.set_tooltip_text(path or "not running now")
+        self.name.set_tooltip_text(
+            self.app if "/" in self.app else path or "not running now"
+        )
         choice = self.exit
         if choice is None or options != self._options:
             if choice is not None:
@@ -241,15 +253,17 @@ class RuleRow(KeyedRow[tuple[str, Exits, str | None]]):
             self.page.set_rule(self.app, self.exit.value())
 
 
-class _AppRow(Gtk.ListBoxRow):
-    def __init__(self, app: str) -> None:
+class AppRow(Gtk.ListBoxRow):
+    def __init__(self, app: str, path: str) -> None:
         super().__init__()
         self.app = app
+        self.search = f"{Path(path).name} {path}".lower()
 
 
 class AppPicker(Gtk.Box):
-    """Running programs by executable name (the name sing-box matches), apps
-    with a window first; typing filters, Add takes the typed name as is."""
+    """Running programs by executable name (the name sing-box matches), or by
+    path when programs share a name; apps with a window first. Typing
+    filters, Add takes the typed name, path or folder as is."""
 
     def __init__(
         self, on_pick: Callable[[str], None], on_cancel: Callable[[], None]
@@ -259,8 +273,10 @@ class AppPicker(Gtk.Box):
         self.on_pick = on_pick
         self.append(label("Add app", "net-form-title"))
         hint = label(
-            "Executable names, as the kernel reports them: Telegram may be "
-            "“Telegram”, Steam's web traffic comes from “steamwebhelper”.",
+            "Type a word (“shardx”, “telegram”) and pick the program. "
+            "Steam's web traffic comes from “steamwebhelper”. "
+            "Add also takes a path, or a folder ending in / for every "
+            "program under it.",
             "net-edit-hint",
         )
         hint.set_wrap(True)
@@ -268,7 +284,7 @@ class AppPicker(Gtk.Box):
         self.append(hint)
         row = hbox(4)
         self.search = Gtk.SearchEntry(
-            hexpand=True, placeholder_text="Filter or type a name"
+            hexpand=True, placeholder_text="Filter, or type a name or path"
         )
         self.search.add_css_class("net-entry")
         _ = self.search.connect("search-changed", self._search_changed)
@@ -296,28 +312,39 @@ class AppPicker(Gtk.Box):
         self._add_typed()
 
     def _activated(self, _list: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
-        if isinstance(row, _AppRow):
+        if isinstance(row, AppRow):
             self.on_pick(row.app)
 
-    def open(self, taken: set[str]) -> None:
+    def open(self, taken: set[str], paths: set[str], windows: set[str]) -> None:
+        """paths: the running executables; windows: those with a window."""
         self.list.remove_all()
-        apps, windows = px.running_apps(), px.window_apps()
-        names = sorted(
-            (n for n in apps if n not in taken),
-            key=lambda n: (n not in windows, n.lower()),
-        )
-        for name in names:
-            r = _AppRow(name)
+        taken = set(taken)
+        by_name: dict[str, list[str]] = {}
+        for path in sorted(paths):
+            by_name.setdefault(Path(path).name, []).append(path)
+        # (rule, path, has a window); versions of one program are one row
+        rows = [
+            (px.picked_rule(path, shared=len(same) > 1), path, path in windows)
+            for same in by_name.values()
+            for path in same
+        ]
+        rows.sort(key=lambda r: (not r[2], Path(r[1]).name.lower(), r[1]))
+        for app, path, window in rows:
+            if app in taken:
+                continue
+            taken.add(app)
+            r = AppRow(app, path)
             line = hbox(8)
+            name = Path(path).name
             line.append(label(name, "net-app-name", hexpand=True, ellipsize=True))
-            path = label(apps[name], "net-edit-hint")
-            path.set_ellipsize(Pango.EllipsizeMode.START)
-            path.set_max_width_chars(26)
-            line.append(path)
-            if name in windows:
+            shown = label(path, "net-edit-hint")
+            shown.set_ellipsize(Pango.EllipsizeMode.START)
+            shown.set_max_width_chars(26)
+            line.append(shown)
+            if window:
                 line.append(label("window", "net-app-window"))
             r.set_child(line)
-            r.set_tooltip_text(apps[name])
+            r.set_tooltip_text(path)
             self.list.append(r)
         self.search.set_text("")
         self.set_visible(True)
@@ -325,7 +352,7 @@ class AppPicker(Gtk.Box):
 
     def _filter(self, row: Gtk.ListBoxRow) -> bool:
         text = self.search.get_text().strip().lower()
-        return not text or (isinstance(row, _AppRow) and text in row.app.lower())
+        return not text or (isinstance(row, AppRow) and text in row.search)
 
     def _add_typed(self) -> None:
         name = self.search.get_text().strip()
@@ -521,9 +548,22 @@ class ProxyPage(Gtk.Box):
         )
         self.check_all_btn.set_visible(bool(st.proxies))
         options = self._exits()
-        running = px.running_apps() if st.rules else {}
+        running: set[str] = px.running_paths() if st.rules else set()
         self.rules.sync(
-            [(r.app, (r.exit, options, running.get(r.app))) for r in st.rules]
+            [
+                (
+                    r.app,
+                    (
+                        r.exit,
+                        options,
+                        "\n".join(
+                            sorted(p for p in running if px.rule_matches(r.app, p))
+                        )
+                        or None,
+                    ),
+                )
+                for r in st.rules
+            ]
         )
         default = self.default
         if default is None or options != self._default_options:
@@ -576,7 +616,7 @@ class ProxyPage(Gtk.Box):
 
     def changed(self) -> None:
         try:
-            px.save_state(self.state)
+            self.app.save_proxy_state()
         except OSError as e:
             self.show_msg(f"Cannot save {px.STATE_PATH}: {e.strerror}", error=True)
         self.app.queue_sync()
@@ -667,7 +707,9 @@ class ProxyPage(Gtk.Box):
             )
             return
         self.paste.set_visible(False)
-        self.picker.open({r.app for r in self.state.rules})
+        self.picker.open(
+            {r.app for r in self.state.rules}, px.running_paths(), px.window_paths()
+        )
 
     def _pick(self, app: str) -> None:
         app = app.strip()
@@ -738,13 +780,20 @@ class ProxyPage(Gtk.Box):
 
 
 def _app_problem(app: str) -> str | None:
-    """Why `app` can't be an executable name, or None."""
+    """Why `app` can't be an executable name, path or folder, or None (the
+    helper's valid_app)."""
+    if _CONTROL_RE.search(app):
+        return f"“{app}” has control characters"
+    if "/" not in app:
+        if not app or app in {".", ".."} or len(app.encode()) > MAX_APP_NAME_BYTES:
+            return f"“{app}” is not an executable name"
+        return None
+    path = px.expand_app(app)
+    bare = path.rstrip("/") if path.endswith("/") else path
     if (
-        not app
-        or app in {".", ".."}
-        or "/" in app
-        or len(app.encode()) > MAX_APP_NAME_BYTES
-        or _CONTROL_RE.search(app)
+        not bare.startswith("/")
+        or os.path.normpath(bare) != bare
+        or len(path.encode()) > MAX_PATH_BYTES
     ):
-        return f"“{app}” is not an executable name"
+        return f"“{app}” is not an absolute path without . or .. parts"
     return None

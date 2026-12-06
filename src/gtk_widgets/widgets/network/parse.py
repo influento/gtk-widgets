@@ -37,7 +37,9 @@ class Proxy:
 
 @dataclass(slots=True)
 class Rule:
-    app: str  # basename of the executable (sing-box's process_name)
+    # basename of the executable (sing-box's process_name), an absolute
+    # path, or a folder ending in / (every executable under it); ~ = home
+    app: str
     exit: str  # a proxy's id or DIRECT
 
 

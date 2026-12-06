@@ -2086,6 +2086,9 @@ class NetworkPopup(WidgetPopup):
     def vpn_names(self) -> dict[str, str]:
         return px.vpn_names(self.client)
 
+    def save_proxy_state(self) -> None:
+        px.save_state(self.proxy_state)
+
     def proxy_uses(self, uuid: str) -> bool:
         """Proxy rules is on and a rule or everything else goes through this
         WireGuard profile."""

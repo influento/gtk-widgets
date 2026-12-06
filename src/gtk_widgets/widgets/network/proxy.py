@@ -20,6 +20,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
@@ -201,7 +202,7 @@ def request(state: State) -> HelperRequest:
             }
             for p in state.proxies
         ],
-        "rules": [{"app": r.app, "exit": r.exit} for r in state.rules],
+        "rules": [{"app": expand_app(r.app), "exit": r.exit} for r in state.rules],
         "default": state.default,
         "kill_switch": state.kill_switch,
     }
@@ -386,15 +387,58 @@ def import_lines(state: State, text: str) -> tuple[int, list[tuple[int, str]]]:
 _DELETED = " (deleted)"  # /proc/<pid>/exe of a replaced executable
 
 
-def running_apps(proc: str = "/proc", uid: int | None = None) -> dict[str, str]:
-    """{executable name: path} of this user's processes: the names sing-box's
-    process_name matches (basename of /proc/<pid>/exe, not comm)."""
+def expand_app(app: str) -> str:
+    """A rule's app as the helper gets it: a leading ~ is the user's home."""
+    if app == "~" or app.startswith("~/"):
+        return str(Path.home()) + app[1:]
+    return app
+
+
+# a folder that holds one version of a program: 158.0.8127.88, 2024.1
+_VERSION_RE = re.compile(r"^\d+(\.\d+)+$")
+
+
+def picked_rule(path: str, *, shared: bool) -> str:
+    """The rule for a running program picked in Add app: the folder above a
+    version folder in its path (so an update keeps matching), else its path
+    when another program shares its name, else its name."""
+    parts = Path(path).parts
+    for i, part in enumerate(parts):
+        if _VERSION_RE.match(part):
+            folder = str(Path(*parts[:i])) + "/"
+            home = str(Path.home()) + "/"
+            return (
+                "~/" + folder.removeprefix(home) if folder.startswith(home) else folder
+            )
+    return path if shared else Path(path).name
+
+
+def rule_title(app: str) -> str:
+    """A rule as the rule list shows it: a folder by its name, a path by the
+    program's name."""
+    return Path(app.rstrip("/")).name if "/" in app else app
+
+
+def rule_matches(app: str, path: str) -> bool:
+    """Whether a rule's app (a name, a path, or a folder ending in /) matches
+    the executable at path, as the helper's sing-box rule does."""
+    app = expand_app(app)
+    if app.endswith("/"):
+        return path.startswith(app)
+    if "/" in app:
+        return path == app
+    return Path(path).name == app
+
+
+def running_paths(proc: str = "/proc", uid: int | None = None) -> set[str]:
+    """The executables of this user's processes, as sing-box sees them
+    (/proc/<pid>/exe; its basename is process_name, not comm)."""
     uid = os.getuid() if uid is None else uid
-    apps: dict[str, str] = {}
+    paths: set[str] = set()
     try:
         pids = [d for d in Path(proc).iterdir() if d.name.isdigit()]
     except OSError:
-        return apps
+        return paths
     for pid in pids:
         try:
             if pid.stat().st_uid != uid:
@@ -402,9 +446,8 @@ def running_apps(proc: str = "/proc", uid: int | None = None) -> dict[str, str]:
             path = str((pid / "exe").readlink())
         except OSError:
             continue  # kernel threads, exited or foreign processes
-        path = path.removesuffix(_DELETED)
-        _ = apps.setdefault(Path(path).name, path)
-    return apps
+        paths.add(path.removesuffix(_DELETED))
+    return paths
 
 
 def window_pids() -> set[int]:
@@ -422,13 +465,13 @@ def window_pids() -> set[int]:
     return set() if isinstance(pids, ParseError) else pids
 
 
-def window_apps(proc: str = "/proc") -> set[str]:
-    names: set[str] = set()
+def window_paths(proc: str = "/proc") -> set[str]:
+    paths: set[str] = set()
     for pid in window_pids():
         with contextlib.suppress(OSError):
             exe = str(Path(f"{proc}/{pid}/exe").readlink())
-            names.add(Path(exe).name.removesuffix(_DELETED))
-    return names
+            paths.add(exe.removesuffix(_DELETED))
+    return paths
 
 
 # --- helper ---

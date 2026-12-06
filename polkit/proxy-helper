@@ -44,6 +44,7 @@ KILL_TABLE = "gtkw_proxy_killswitch"
 MAX_INPUT = 64 * 1024
 MAX_PROXIES = 32
 MAX_RULES = 128
+MAX_PATH_BYTES = 4096  # PATH_MAX
 MAX_VPNS = 32
 MAX_PEERS = 16
 MAX_ADDRESSES = 16
@@ -132,11 +133,49 @@ def valid_host(host):
 
 
 def valid_app(app):
-    """An executable name as sing-box matches it: basename of /proc/<pid>/exe."""
-    _text(app, "app", 255)
-    if not app or app in (".", "..") or "/" in app or app != app.strip():
-        raise Refused(f"app {app!r}: expected an executable name")
+    """An executable name (basename of /proc/<pid>/exe), an absolute
+    executable path, or an absolute folder ending in / (every executable
+    under it)."""
+    _text(app, "app", MAX_PATH_BYTES)
+    if "/" not in app:
+        if not app or app in (".", "..") or app != app.strip() or len(app.encode()) > 255:
+            raise Refused(f"app {app!r}: expected an executable name")
+        return app
+    folder = app.endswith("/")
+    path = app.rstrip("/") if folder else app
+    # normpath leaves only a path with no ., .. or // parts unchanged
+    if not path.startswith("/") or os.path.normpath(path) != path:
+        raise Refused(f"app {app!r}: expected an absolute path without . or .. parts")
     return app
+
+
+def app_kind(app):
+    return "folder" if app.endswith("/") else "path" if "/" in app else "name"
+
+
+# Go's regexp.QuoteMeta: sing-box's process_path_regex is a Go regexp
+GO_META_RE = re.compile(r"([\\.+*?()|\[\]{}^$])")
+
+
+def app_matches(rules):
+    """[(sing-box match, exit)] for the app rules, first match wins: exact
+    paths, then folders (deeper first), then names."""
+    out = []
+    by_exit = {}
+    for r in rules:
+        if app_kind(r["app"]) == "path":
+            by_exit.setdefault(r["exit"], []).append(r["app"])
+    out += [({"process_path": apps}, exit_) for exit_, apps in by_exit.items()]
+    folders = sorted((r for r in rules if app_kind(r["app"]) == "folder"),
+                     key=lambda r: -len(r["app"]))
+    out += [({"process_path_regex": ["^" + GO_META_RE.sub(r"\\\1", r["app"])]}, r["exit"])
+            for r in folders]
+    by_exit = {}
+    for r in rules:
+        if app_kind(r["app"]) == "name":
+            by_exit.setdefault(r["exit"], []).append(r["app"])
+    out += [({"process_name": apps}, exit_) for exit_, apps in by_exit.items()]
+    return out
 
 
 def _int(value, what, low, high):
@@ -290,9 +329,7 @@ def build_config(req, ipv6=True):
     IPv6 through the TUN, try it first, and sing-box could not dial it out.
     """
     proxies, vpns, rules = req["proxies"], req["vpns"], req["rules"]
-    by_exit = {}
-    for r in rules:
-        by_exit.setdefault(r["exit"], []).append(r["app"])
+    matches = app_matches(rules)
     quic_blocked = {p["id"] for p in proxies if p["block_quic"]}
 
     outbounds = [{"type": "direct", "tag": "direct"}]
@@ -306,17 +343,23 @@ def build_config(req, ipv6=True):
 
     route_rules = []
     # QUIC reject must come before sniff: only then does reject answer with
-    # ICMP unreachable, so browsers fall back to TCP at once
-    for pid in sorted(quic_blocked):
-        if by_exit.get(pid):
-            route_rules.append({"process_name": by_exit[pid], "network": "udp", "port": 443,
-                                "action": "reject"})
+    # ICMP unreachable, so browsers fall back to TCP at once. A match whose
+    # process an earlier one takes (a path before its name) excludes it.
+    quic = {"network": "udp", "port": 443}
+    for i, (match, exit_) in enumerate(matches):
+        if exit_ not in quic_blocked:
+            continue
+        earlier = [dict(m, invert=True) for m, _ in matches[:i] if m.keys() != match.keys()
+                   or "process_path_regex" in m]
+        if earlier:
+            route_rules.append({"type": "logical", "mode": "and",
+                                "rules": [match, *earlier, quic], "action": "reject"})
+        else:
+            route_rules.append(dict(match, **quic, action="reject"))
     if req["default"] in quic_blocked:
-        quic = {"network": "udp", "port": 443}
-        if rules:
+        if matches:
             route_rules.append({"type": "logical", "mode": "and", "rules": [
-                {"process_name": [r["app"] for r in rules], "invert": True}, quic],
-                "action": "reject"})
+                *(dict(m, invert=True) for m, _ in matches), quic], "action": "reject"})
         else:
             route_rules.append(dict(quic, action="reject"))
     route_rules += [
@@ -336,15 +379,14 @@ def build_config(req, ipv6=True):
     if addrs:
         route_rules.append({"ip_cidr": addrs, "action": "route", "outbound": "direct"})
     # A VPN exit resolves its apps' names itself, through the tunnel: the
-    # wireguard endpoint would otherwise ask the local resolver (dns final)
-    for v in vpns:
-        if by_exit.get(v["id"]):
-            route_rules.append(dict({"process_name": by_exit[v["id"]]},
-                                    **vpn_resolve(v, ipv6)))
-    for exit_ in ["direct"] + [p["id"] for p in proxies] + [v["id"] for v in vpns]:
-        if by_exit.get(exit_):
-            route_rules.append({"process_name": by_exit[exit_], "action": "route",
-                                "outbound": exit_})
+    # wireguard endpoint would otherwise ask the local resolver (dns final).
+    # Each resolve sits just before its route, so a process an earlier
+    # route took is never resolved by a later match's VPN.
+    vpn_by_id = {v["id"]: v for v in vpns}
+    for match, exit_ in matches:
+        if exit_ in vpn_by_id:
+            route_rules.append(dict(match, **vpn_resolve(vpn_by_id[exit_], ipv6)))
+        route_rules.append(dict(match, action="route", outbound=exit_))
     default_vpn = next((v for v in vpns if v["id"] == req["default"]), None)
     if default_vpn:
         route_rules.append(vpn_resolve(default_vpn, ipv6))
