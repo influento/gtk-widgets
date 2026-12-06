@@ -1,5 +1,5 @@
 # py-gate's lint rules, extended by the project's ruff.toml. Why each rule is
-# off: ecosystems/python/gate/CLAUDE.md, "Rules". A rule that is wrong for a project
+# off: ecosystems/python/gate/AGENTS.md, "Rules". A rule that is wrong for a project
 # goes into that project's ruff.toml, after the extend.
 line-length = 88
 extend-exclude = ["py-gate"]

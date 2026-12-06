@@ -1,7 +1,7 @@
 """py-gate's own rules: what ruff and basedpyright cannot see or switch off.
 
 usage: python py-gate/check.py   from the project root; one line per problem: path:line: rule: how to fix
-Rules: python/gate/CLAUDE.md, "Rules".
+Rules: python/gate/AGENTS.md, "Rules".
 """
 
 import ast
