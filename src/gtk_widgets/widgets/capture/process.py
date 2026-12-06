@@ -467,8 +467,10 @@ def make_gif(folder: str, size: GifSize | None = None) -> str:
                 "-i",
                 str(palette),
                 "-filter_complex",
-                f"[0:v]{shrink}{EXACT}[g];"
-                f"[g][1:v]paletteuse=dither={DITHER}:diff_mode=rectangle",
+                (
+                    f"[0:v]{shrink}{EXACT}[g];"
+                    f"[g][1:v]paletteuse=dither={DITHER}:diff_mode=rectangle"
+                ),
                 "-fps_mode",
                 "passthrough",
                 "-loop",
