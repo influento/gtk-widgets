@@ -249,7 +249,8 @@ def _print_bug(text: str) -> None:
 class ProxyMonitor:
     """Follows gtk-widgets-proxy.service and probes the proxies in use."""
 
-    def __init__(self) -> None:
+    def __init__(self, vpn_names: Callable[[], px.VpnNames]) -> None:
+        self._vpn_names = vpn_names
         self._was: str | None = None  # "up" / "down" / "crashed" as last seen
         self._fails: dict[str, int] = {}  # proxy id -> consecutive failed probes
         self._down: set[str] = set()  # proxy ids reported as not answering
@@ -276,7 +277,7 @@ class ProxyMonitor:
         if now == "up":
             notify(
                 "Proxy rules back on" if was == "crashed" else "Proxy rules on",
-                px.summary(st),
+                px.summary(st, self._vpn_names()),
                 "network-vpn",
             )
             self._fails.clear()
@@ -603,7 +604,7 @@ class NetworkAgent(Gtk.Application):
         NM.Client.new_async(None, self._on_client)
         self.agent = PromptAgent(self)
         self.agent.init_async(GLib.PRIORITY_DEFAULT, None, self._on_agent)
-        self.proxy_monitor = ProxyMonitor()
+        self.proxy_monitor = ProxyMonitor(lambda: px.vpn_names(self.client))
 
     @override
     def do_activate(self) -> None:

@@ -1,6 +1,7 @@
 """Proxy rules page: SOCKS5 proxies (paste to import, check, Block QUIC,
-delete), per-app rules (running-process picker or manual name), the exit for
-everything else and the kill switch. Edits save to the state file at once;
+delete), per-app rules (running-process picker or manual name) whose exits are
+direct, a proxy or a WireGuard profile, the exit for everything else and the
+kill switch. Edits save to the state file at once;
 while Proxy rules is on, an Apply bar restarts sing-box with them."""
 
 import re
@@ -46,6 +47,10 @@ class ProxyHost(Protocol):
     def proxy_watch(self) -> px.ServiceWatch | None: ...
 
     def queue_sync(self) -> None: ...
+
+    def vpn_names(self) -> dict[str, str]: ...
+
+    def apply_proxy(self, on_done: Callable[[str | None], None]) -> None: ...
 
 
 def check_line(res: CheckState) -> tuple[str, str | None]:
@@ -427,7 +432,13 @@ class ProxyPage(Gtk.Box):
         self.default_box = hbox(0)
         other.append(self.default_box)
         sec.append(other)
-        lan = label("LAN and private addresses always go direct.", "net-edit-hint")
+        lan = label(
+            "Exits: direct, a proxy or a WireGuard profile (VPN). LAN and private "
+            "addresses always go direct.",
+            "net-edit-hint",
+        )
+        lan.set_wrap(True)
+        lan.set_max_width_chars(48)
         sec.append(lan)
         body.append(sec)
         self.default: Choice[str] | None = None
@@ -509,9 +520,7 @@ class ProxyPage(Gtk.Box):
             ]
         )
         self.check_all_btn.set_visible(bool(st.proxies))
-        options = [(px.DIRECT, "direct")] + [
-            (p.id, px.exit_label(st, p.id)) for p in st.proxies
-        ]
+        options = self._exits()
         running = px.running_apps() if st.rules else {}
         self.rules.sync(
             [(r.app, (r.exit, options, running.get(r.app))) for r in st.rules]
@@ -543,6 +552,15 @@ class ProxyPage(Gtk.Box):
         self.apply_bar.set_visible(pending or self._applying)
         self.apply_btn.set_sensitive(not self._applying)
         self._syncing = False
+
+    def _exits(self) -> Exits:
+        """direct, the proxies, the WireGuard profiles, then any exit a rule
+        names that is gone (a deleted VPN profile)."""
+        st, vpns = self.state, self.app.vpn_names()
+        exits = [px.DIRECT, *(p.id for p in st.proxies), *vpns]
+        used = [r.exit for r in st.rules] + [st.default]
+        exits += [e for e in dict.fromkeys(used) if e not in exits]
+        return [(e, px.exit_label(st, e, vpns)) for e in exits]
 
     def show_msg(
         self, text: str | None, *, error: bool = False, ok: bool = False
@@ -643,8 +661,10 @@ class ProxyPage(Gtk.Box):
     # --- rules ---
 
     def _open_picker(self) -> None:
-        if not self.state.proxies:
-            self.show_msg("Paste a proxy first", error=True)
+        if not self.state.proxies and not self.app.vpn_names():
+            self.show_msg(
+                "Paste a proxy or import a WireGuard profile first", error=True
+            )
             return
         self.paste.set_visible(False)
         self.picker.open({r.app for r in self.state.rules})
@@ -659,9 +679,10 @@ class ProxyPage(Gtk.Box):
             self.show_msg(f"{app} already has a rule", error=True)
             return
         self.picker.set_visible(False)
-        exit_ = self.state.proxies[0].id
+        vpns = self.app.vpn_names()
+        exit_ = self.state.proxies[0].id if self.state.proxies else next(iter(vpns))
         self.state.rules.append(Rule(app, exit_))
-        self.show_msg(f"{app} → {exit_}")
+        self.show_msg(f"{app} → {px.exit_name(exit_, vpns)}")
         self.changed()
 
     def set_rule(self, app: str, exit_: str) -> None:
@@ -708,10 +729,12 @@ class ProxyPage(Gtk.Box):
             if err:
                 self.show_msg(f"Not applied: {err}", error=True)
             else:
-                self.show_msg(f"Applied: {px.summary(self.state)}", ok=True)
+                self.show_msg(
+                    f"Applied: {px.summary(self.state, self.app.vpn_names())}", ok=True
+                )
             self.app.queue_sync()
 
-        px.apply(self.state, done)
+        self.app.apply_proxy(done)
 
 
 def _app_problem(app: str) -> str | None:

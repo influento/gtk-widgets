@@ -1565,14 +1565,15 @@ class NetworkPopup(WidgetPopup):
         w, st = self.proxy_watch, self.proxy_state
         active, stopping = bool(w and w.active), self._proxy_busy == "stopping"
         starting = self._proxy_busy == "starting" or bool(w and w.starting)
-        pairs = [(r.app, px.exit_label(st, r.exit)) for r in st.rules]
-        pairs.append(("everything else", px.exit_label(st, st.default)))
+        vpns = self.vpn_names()
+        pairs = [(r.app, px.exit_label(st, r.exit, vpns)) for r in st.rules]
+        pairs.append(("everything else", px.exit_label(st, st.default, vpns)))
         return ProxyInfo(
             up=(active or starting) and not stopping,
             on=active and not starting and not stopping,
             going=stopping,
             crashed=bool(w and w.crashed),
-            summary=px.summary(st),
+            summary=px.summary(st, vpns),
             pairs=pairs,
         )
 
@@ -2082,6 +2083,20 @@ class NetworkPopup(WidgetPopup):
 
     # --- Proxy rules ---
 
+    def vpn_names(self) -> dict[str, str]:
+        return px.vpn_names(self.client)
+
+    def proxy_uses(self, uuid: str) -> bool:
+        """Proxy rules is on and a rule or everything else goes through this
+        WireGuard profile."""
+        w = self.proxy_watch
+        return bool(w and w.active) and px.VPN_PREFIX + uuid in px.used_vpn_exits(
+            self.proxy_state
+        )
+
+    def apply_proxy(self, on_done: Callable[[str | None], None]) -> None:
+        px.apply(self.client, self.proxy_state, on_done)
+
     def open_proxy_page(self) -> None:
         self._show_page("proxies")
 
@@ -2113,13 +2128,14 @@ class NetworkPopup(WidgetPopup):
                 self.set_status(f"Proxy rules did not start: {err}", error=True)
             else:
                 self.set_status(
-                    f"Proxy rules on: {px.summary(self.proxy_state)}", ok=True
+                    f"Proxy rules on: {px.summary(self.proxy_state, self.vpn_names())}",
+                    ok=True,
                 )
             self.queue_sync()
 
         def start() -> None:
             self.set_status("Starting proxy rules…")
-            px.apply(self.proxy_state, done)
+            self.apply_proxy(done)
 
         def failed(_why: str) -> None:
             self._proxy_busy = None

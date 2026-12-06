@@ -28,7 +28,9 @@ _sway: list[tuple[Gio.Subprocess, Path]] = []
 
 def pytest_configure(config: pytest.Config) -> None:
     del config
-    gi.require_versions({"Gtk": "4.0", "Gdk": "4.0", "Gtk4LayerShell": "1.0"})
+    gi.require_versions(
+        {"Gtk": "4.0", "Gdk": "4.0", "Gtk4LayerShell": "1.0", "NM": "1.0"}
+    )
     # A socket path has a 108-byte limit, so the runtime dir, not a tmp_path.
     runtime = Path(tempfile.mkdtemp(prefix="sway-", dir=GLib.get_user_runtime_dir()))
     sway_config = runtime / "config"

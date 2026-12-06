@@ -61,3 +61,8 @@
   miss how the voice sounds, so the user picks by ear. Start with a spike:
   does offline filtering match the live filter, which scores match the user's
   ear, and how short can the guided take be.
+- **network: pick the DNS for a VPN exit by measuring.** Proxy rules resolves an
+  app's names on a VPN exit through the profile's DNS (1.1.1.1 in the tunnel
+  when it has none). Idea: let the user set other DNS servers (public ones, through
+  the tunnel) per exit, measure each one's lookup time through the tunnel, and
+  pick the fastest. The user's idea (2026-12-06).

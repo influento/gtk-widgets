@@ -7,10 +7,10 @@ Intended to be run ONLY via pkexec, authorised by the bundled polkit rule
 It builds the sing-box config for per-app proxy routing and starts or stops
 gtk-widgets-proxy.service. Security model:
   - The caller never supplies a config, a path or a command. `apply` reads a
-    small structured JSON document on stdin (proxies, app rules, default exit,
-    kill switch), validates every field against a strict schema and builds the
+    small structured JSON document on stdin (proxies, WireGuard VPN exits,
+    app rules, default exit, kill switch), validates every field against a strict schema and builds the
     sing-box config itself, so paths sing-box writes to (cache, log) stay fixed.
-  - The config holds the proxy passwords: it is written root:sing-box 0640 in a
+  - The config holds the proxy passwords and VPN private keys: it is written root:sing-box 0640 in a
     root:sing-box 0750 directory, never readable by other users. Passwords are
     read from stdin, never from argv (visible to every user in /proc).
   - Every external command is discrete argv; no shell is ever invoked.
@@ -21,6 +21,7 @@ Usage: proxy-helper [--check] apply < request.json
        proxy-helper stop
 """
 
+import base64
 import grp
 import ipaddress
 import json
@@ -43,8 +44,19 @@ KILL_TABLE = "gtkw_proxy_killswitch"
 MAX_INPUT = 64 * 1024
 MAX_PROXIES = 32
 MAX_RULES = 128
+MAX_VPNS = 32
+MAX_PEERS = 16
+MAX_ADDRESSES = 16
+MAX_DNS = 8
+WG_KEY_BYTES = 32
+MIN_MTU, MAX_MTU = 576, 9000  # 0 = sing-box's default
+MAX_KEEPALIVE = 65535
+# a VPN profile without DNS servers resolves through this one, inside the tunnel
+FALLBACK_DNS = "1.1.1.1"
 
 PROXY_ID_RE = re.compile(r"^p[1-9][0-9]?$")
+# a VPN exit is its NetworkManager profile's UUID
+VPN_ID_RE = re.compile(r"^vpn:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 LABEL_RE = re.compile(r"^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -127,6 +139,85 @@ def valid_app(app):
     return app
 
 
+def _int(value, what, low, high):
+    if type(value) is not int or not low <= value <= high:
+        raise Refused(f"{what}: expected a whole number {low}-{high}")
+    return value
+
+
+def _list(value, what, max_len, min_len=0):
+    if not isinstance(value, list) or not min_len <= len(value) <= max_len:
+        raise Refused(f"{what}: expected a list of {min_len}-{max_len} items")
+    return value
+
+
+def _wg_key(value, what):
+    try:
+        raw = base64.b64decode(value, validate=True) if isinstance(value, str) else b""
+    except ValueError:
+        raw = b""
+    if len(raw) != WG_KEY_BYTES:
+        raise Refused(f"{what}: not a WireGuard key")
+    return value
+
+
+def _cidrs(values, what, max_len, interface):
+    out = []
+    for v in _list(values, what, max_len, 1):
+        try:
+            net = ipaddress.ip_interface(v) if interface else ipaddress.ip_network(v)
+        except (ValueError, TypeError):
+            raise Refused(f"{what}: {v!r} is not an address/prefix") from None
+        out.append(str(net))
+    return out
+
+
+def validate_vpn(v, i):
+    _keys(v, f"vpn {i + 1}", ("id", "private_key", "address", "mtu", "dns", "peers"))
+    vid = v["id"]
+    if not isinstance(vid, str) or not VPN_ID_RE.match(vid):
+        raise Refused(f"vpn {i + 1}: id must be vpn:<profile uuid>")
+    try:
+        return _vpn_fields(v, vid)
+    except Refused as e:
+        raise Refused(f"vpn {vid}: {e}") from None
+
+
+def _vpn_fields(v, vid):
+    mtu = v["mtu"]
+    if mtu != 0:
+        _int(mtu, "mtu", MIN_MTU, MAX_MTU)
+    dns = []
+    for d in _list(v["dns"], "dns", MAX_DNS):
+        try:
+            dns.append(str(ipaddress.ip_address(d)))
+        except (ValueError, TypeError):
+            raise Refused(f"dns: {d!r} is not an IP address") from None
+    peers = []
+    for n, p in enumerate(_list(v["peers"], "peers", MAX_PEERS, 1)):
+        pw = f"peer {n + 1}"
+        _keys(p, pw, ("public_key", "pre_shared_key", "host", "port", "allowed_ips",
+                      "keepalive"))
+        try:
+            host, is_ip = valid_host(p["host"])
+        except Refused as e:
+            raise Refused(f"{pw}: {e}") from None
+        psk = _text(p["pre_shared_key"], f"{pw} preshared key", 64)
+        peers.append({
+            "public_key": _wg_key(p["public_key"], f"{pw} public key"),
+            "pre_shared_key": psk and _wg_key(psk, f"{pw} preshared key"),
+            "host": host, "is_ip": is_ip,
+            "port": _int(p["port"], f"{pw} port", 1, 65535),
+            "allowed_ips": _cidrs(p["allowed_ips"], f"{pw} allowed IPs", MAX_ADDRESSES,
+                                  interface=False),
+            "keepalive": _int(p["keepalive"], f"{pw} keepalive", 0, MAX_KEEPALIVE),
+        })
+    address = _cidrs(v["address"], "address", MAX_ADDRESSES, interface=True)
+    return {"id": vid, "private_key": _wg_key(v["private_key"], "private key"),
+            "address": address, "mtu": mtu, "dns": dns or [FALLBACK_DNS],
+            "ipv6": any(":" in a for a in address), "peers": peers}
+
+
 def _exit(value, exits, what):
     if not isinstance(value, str) or value not in exits:
         raise Refused(f"{what}: unknown exit {value!r}")
@@ -135,7 +226,7 @@ def _exit(value, exits, what):
 
 def validate(req):
     """Checked, normalised request; raises Refused on anything unexpected."""
-    _keys(req, "request", ("proxies", "rules", "default", "kill_switch"))
+    _keys(req, "request", ("proxies", "rules", "default", "kill_switch"), ("vpns",))
     if not isinstance(req["proxies"], list) or len(req["proxies"]) > MAX_PROXIES:
         raise Refused(f"proxies: expected a list of at most {MAX_PROXIES}")
     proxies, ids = [], set()
@@ -159,7 +250,12 @@ def validate(req):
         proxies.append({"id": pid, "host": host, "is_ip": is_ip, "port": port,
                         "username": user, "password": password,
                         "block_quic": _bool(p["block_quic"], f"proxy {pid} block_quic")})
-    exits = ids | {"direct"}
+    vpns = [validate_vpn(v, i)
+            for i, v in enumerate(_list(req.get("vpns", []), "vpns", MAX_VPNS))]
+    vpn_ids = {v["id"] for v in vpns}
+    if len(vpn_ids) != len(vpns):
+        raise Refused("vpns: duplicate id")
+    exits = ids | vpn_ids | {"direct"}
     if not isinstance(req["rules"], list) or len(req["rules"]) > MAX_RULES:
         raise Refused(f"rules: expected a list of at most {MAX_RULES}")
     rules, apps = [], set()
@@ -172,8 +268,9 @@ def validate(req):
         rules.append({"app": app, "exit": _exit(r["exit"], exits, f"app {app!r}")})
     _exit(req["default"], exits, "default")
     if not any(r["exit"] != "direct" for r in rules) and req["default"] == "direct":
-        raise Refused("nothing goes through a proxy: add an app rule or pick a proxy as default")
-    return {"proxies": proxies, "rules": rules, "default": req["default"],
+        raise Refused("nothing goes through a proxy or VPN: add an app rule or pick "
+                      "one for everything else")
+    return {"proxies": proxies, "vpns": vpns, "rules": rules, "default": req["default"],
             "kill_switch": _bool(req["kill_switch"], "kill_switch")}
 
 
@@ -192,7 +289,7 @@ def build_config(req, ipv6=True):
     address and AAAA queries an empty answer. Else apps would see working
     IPv6 through the TUN, try it first, and sing-box could not dial it out.
     """
-    proxies, rules = req["proxies"], req["rules"]
+    proxies, vpns, rules = req["proxies"], req["vpns"], req["rules"]
     by_exit = {}
     for r in rules:
         by_exit.setdefault(r["exit"], []).append(r["app"])
@@ -205,6 +302,7 @@ def build_config(req, ipv6=True):
         if p["username"]:
             ob["username"], ob["password"] = p["username"], p["password"]
         outbounds.append(ob)
+    endpoints = [wireguard_endpoint(v) for v in vpns]
 
     route_rules = []
     # QUIC reject must come before sniff: only then does reject answer with
@@ -227,17 +325,29 @@ def build_config(req, ipv6=True):
          "action": "hijack-dns"},
         {"ip_is_private": True, "action": "route", "outbound": "direct"},
     ]
-    # the proxies themselves are always reached directly (no proxy chains)
-    names = sorted({p["host"] for p in proxies if not p["is_ip"]})
-    addrs = sorted({p["host"] for p in proxies if p["is_ip"]})
+    # the proxies and VPN servers themselves are always reached directly
+    # (no chains)
+    servers = [(p["host"], p["is_ip"]) for p in proxies]
+    servers += [(peer["host"], peer["is_ip"]) for v in vpns for peer in v["peers"]]
+    names = sorted({host for host, is_ip in servers if not is_ip})
+    addrs = sorted({host for host, is_ip in servers if is_ip})
     if names:
         route_rules.append({"domain": names, "action": "route", "outbound": "direct"})
     if addrs:
         route_rules.append({"ip_cidr": addrs, "action": "route", "outbound": "direct"})
-    for exit_ in ["direct"] + [p["id"] for p in proxies]:
+    # A VPN exit resolves its apps' names itself, through the tunnel: the
+    # wireguard endpoint would otherwise ask the local resolver (dns final)
+    for v in vpns:
+        if by_exit.get(v["id"]):
+            route_rules.append(dict({"process_name": by_exit[v["id"]]},
+                                    **vpn_resolve(v, ipv6)))
+    for exit_ in ["direct"] + [p["id"] for p in proxies] + [v["id"] for v in vpns]:
         if by_exit.get(exit_):
             route_rules.append({"process_name": by_exit[exit_], "action": "route",
                                 "outbound": exit_})
+    default_vpn = next((v for v in vpns if v["id"] == req["default"]), None)
+    if default_vpn:
+        route_rules.append(vpn_resolve(default_vpn, ipv6))
 
     dns_rules = [{"domain_suffix": LOCAL_SUFFIXES, "action": "route", "server": "dns-local"}]
     if names:
@@ -259,7 +369,8 @@ def build_config(req, ipv6=True):
             "servers": [
                 {"type": "local", "tag": "dns-local"},
                 fake,
-            ],
+            ] + [{"type": "udp", "tag": dns_tag(v), "server": v["dns"][0],
+                  "detour": v["id"]} for v in vpns],
             "rules": dns_rules,
             "final": "dns-local",
         },
@@ -271,6 +382,7 @@ def build_config(req, ipv6=True):
             "stack": "mixed",
         }],
         "outbounds": outbounds,
+        **({"endpoints": endpoints} if endpoints else {}),
         "route": {
             "rules": route_rules,
             "final": req["default"],
@@ -280,6 +392,38 @@ def build_config(req, ipv6=True):
         # fake IP mappings survive a restart (Apply), so open connections' names stay known
         "experimental": {"cache_file": {"enabled": True, "path": "cache.db", "store_fakeip": True}},
     }
+
+
+def dns_tag(vpn):
+    return "dns-" + vpn["id"]
+
+
+def vpn_resolve(vpn, ipv6):
+    """The route action that resolves a VPN exit's names through its DNS, in
+    the tunnel; IPv4 only when the tunnel or the host has no IPv6."""
+    action = {"action": "resolve", "server": dns_tag(vpn)}
+    if not (ipv6 and vpn["ipv6"]):
+        action["strategy"] = "ipv4_only"
+    return action
+
+
+def wireguard_endpoint(vpn):
+    """sing-box's userspace WireGuard: it dials the server itself, so the
+    NetworkManager profile is never activated."""
+    peers = []
+    for p in vpn["peers"]:
+        peer = {"address": p["host"], "port": p["port"], "public_key": p["public_key"]}
+        if p["pre_shared_key"]:
+            peer["pre_shared_key"] = p["pre_shared_key"]
+        peer["allowed_ips"] = p["allowed_ips"]
+        if p["keepalive"]:
+            peer["persistent_keepalive_interval"] = p["keepalive"]
+        peers.append(peer)
+    ep = {"type": "wireguard", "tag": vpn["id"], "system": False,
+          "address": vpn["address"], "private_key": vpn["private_key"], "peers": peers}
+    if vpn["mtu"]:
+        ep["mtu"] = vpn["mtu"]
+    return ep
 
 
 def killswitch_ruleset(sing_box_uid):

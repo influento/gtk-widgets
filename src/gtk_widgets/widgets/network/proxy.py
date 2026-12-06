@@ -3,6 +3,11 @@ parser, the root helper call and a watch on gtk-widgets-proxy.service.
 
 Shared by the popup (main.py, proxypage.py), network-agent and network-status.
 
+An exit is DIRECT, a proxy's id or a WireGuard profile of NetworkManager
+(VPN_PREFIX + its UUID). sing-box dials a VPN exit's server itself, so the
+profile is never activated; its private key is read from NetworkManager at each
+apply and never stored here.
+
 State lives in ~/.config/gtk-widgets/network-proxy.json (0600): the proxies
 with their passwords (the popup's checks need them), the app rules, the default
 exit, the kill switch, the last check results and the digest of the request the
@@ -17,11 +22,11 @@ import json
 import os
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
-from gi.repository import Gio, GLib, GObject
+from gi.repository import NM, Gio, GLib, GObject
 
 from gtk_widgets.lib.parse import ParseError
 from gtk_widgets.widgets.network.parse import (
@@ -48,6 +53,8 @@ HELPER = "/usr/lib/gtk-widgets/proxy-helper"
 UNIT = "gtk-widgets-proxy.service"
 MAX_PROXIES = 32
 MAX_ID = 100  # proxy ids are p1 .. p99; MAX_PROXIES keeps them from running out
+VPN_PREFIX = "vpn:"  # + a WireGuard profile's UUID: a VPN exit
+type VpnNames = Mapping[str, str]  # VPN exit -> its profile's name
 
 SD_BUS, SD_PATH = "org.freedesktop.systemd1", "/org/freedesktop/systemd1"
 SD_MANAGER, SD_UNIT = (
@@ -101,8 +108,31 @@ def next_id(state: State) -> str:
     return next(f"p{i}" for i in range(1, MAX_ID) if f"p{i}" not in used)
 
 
-def exit_name(_state: State, exit_: str) -> str:
-    return "direct" if exit_ == DIRECT else exit_
+class VpnProblem(ValueError):
+    """A VPN exit that cannot be used: its profile is gone or is no WireGuard."""
+
+
+def is_vpn_exit(exit_: str) -> bool:
+    return exit_.startswith(VPN_PREFIX)
+
+
+def vpn_names(client: NM.Client | None) -> dict[str, str]:
+    """The WireGuard profiles as exits, {exit: profile name}, by name."""
+    if client is None:
+        return {}
+    conns = sorted(
+        (c for c in client.get_connections() if c.get_connection_type() == "wireguard"),
+        key=lambda c: c.get_id().lower(),
+    )
+    return {VPN_PREFIX + c.get_uuid(): c.get_id() for c in conns}
+
+
+def exit_name(exit_: str, vpns: VpnNames) -> str:
+    if exit_ == DIRECT:
+        return "direct"
+    if is_vpn_exit(exit_):
+        return vpns.get(exit_, "missing VPN")
+    return exit_
 
 
 def remove_proxy(state: State, pid: str) -> None:
@@ -128,6 +158,24 @@ class HelperRule(TypedDict):
     exit: str
 
 
+class HelperPeer(TypedDict):
+    public_key: str
+    pre_shared_key: str
+    host: str
+    port: int
+    allowed_ips: list[str]
+    keepalive: int
+
+
+class HelperVpn(TypedDict):
+    id: str
+    private_key: str
+    address: list[str]
+    mtu: int
+    dns: list[str]
+    peers: list[HelperPeer]
+
+
 class HelperRequest(TypedDict):
     """What the helper gets on stdin (polkit/proxy-helper validates it)."""
 
@@ -135,10 +183,12 @@ class HelperRequest(TypedDict):
     rules: list[HelperRule]
     default: str
     kill_switch: bool
+    vpns: NotRequired[list[HelperVpn]]
 
 
 def request(state: State) -> HelperRequest:
-    """What the helper gets: only the fields it validates, no names or checks."""
+    """What the helper gets, but the VPN exits' settings: only the fields it
+    validates, no names or checks. Its digest tells unapplied changes."""
     return {
         "proxies": [
             {
@@ -157,36 +207,140 @@ def request(state: State) -> HelperRequest:
     }
 
 
+def helper_request(state: State, vpns: list[HelperVpn]) -> HelperRequest:
+    return {**request(state), "vpns": vpns}
+
+
+def used_vpn_exits(state: State) -> list[str]:
+    exits = [r.exit for r in state.rules] + [state.default]
+    return list(dict.fromkeys(e for e in exits if is_vpn_exit(e)))
+
+
+def vpn_exit(conn: NM.Connection) -> HelperVpn | VpnProblem:
+    """A WireGuard profile, its secrets merged in, as the helper's VPN exit."""
+    s_wg = conn.get_setting_by_name(NM.SETTING_WIREGUARD_SETTING_NAME)
+    if not isinstance(s_wg, NM.SettingWireGuard):
+        return VpnProblem(f"{conn.get_id()} is not a WireGuard profile")
+    address: list[str] = []
+    dns: list[str] = []
+    settings: tuple[NM.SettingIPConfig | None, ...] = (
+        conn.get_setting_ip4_config(),
+        conn.get_setting_ip6_config(),
+    )
+    for s_ip in settings:
+        if not s_ip:
+            continue
+        for i in range(s_ip.get_num_addresses()):
+            a = s_ip.get_address(i)
+            address.append(f"{a.get_address()}/{a.get_prefix()}")
+        dns += [s_ip.get_dns(i) for i in range(s_ip.get_num_dns())]
+    peers: list[HelperPeer] = []
+    for i in range(s_wg.get_peers_len()):
+        peer = s_wg.get_peer(i)
+        host, _, port = (peer.get_endpoint() or "").rpartition(":")
+        allowed = [
+            peer.get_allowed_ip(j, None) for j in range(peer.get_allowed_ips_len())
+        ]
+        peers.append(
+            {
+                "public_key": peer.get_public_key() or "",
+                "pre_shared_key": peer.get_preshared_key() or "",
+                "host": host.removeprefix("[").removesuffix("]"),
+                "port": int(port) if port.isdigit() else 0,
+                "allowed_ips": [a for a in allowed if a],
+                "keepalive": peer.get_persistent_keepalive(),
+            }
+        )
+    return {
+        "id": VPN_PREFIX + conn.get_uuid(),
+        "private_key": s_wg.get_private_key() or "",
+        "address": address,
+        "mtu": s_wg.get_mtu(),
+        "dns": list(dict.fromkeys(dns)),
+        "peers": peers,
+    }
+
+
+def fetch_vpn_exits(
+    client: NM.Client | None,
+    state: State,
+    on_done: Callable[[list[HelperVpn] | VpnProblem], None],
+) -> None:
+    """The VPN exits the state uses, each with its secrets from NetworkManager."""
+    todo = used_vpn_exits(state)
+    found: list[HelperVpn] = []
+
+    def next_one() -> None:
+        if not todo:
+            on_done(found)
+            return
+        exit_ = todo.pop(0)
+        conn = (
+            client.get_connection_by_uuid(exit_.removeprefix(VPN_PREFIX))
+            if client
+            else None
+        )
+        if conn is None:
+            apps = [r.app for r in state.rules if r.exit == exit_]
+            if state.default == exit_:
+                apps.append("everything else")
+            on_done(
+                VpnProblem(
+                    f"a VPN profile is gone: pick another exit for {', '.join(apps)}"
+                )
+            )
+            return
+
+        def got(rc: NM.RemoteConnection, res: Gio.AsyncResult) -> None:
+            try:
+                secrets = rc.get_secrets_finish(res)
+                full = NM.SimpleConnection.new_clone(rc)
+                _ = full.update_secrets(NM.SETTING_WIREGUARD_SETTING_NAME, secrets)
+            except GLib.Error as e:
+                on_done(VpnProblem(f"cannot read {rc.get_id()}'s key: {e.message}"))
+                return
+            vpn = vpn_exit(full)
+            if isinstance(vpn, VpnProblem):
+                on_done(vpn)
+                return
+            found.append(vpn)
+            next_one()
+
+        conn.get_secrets_async(NM.SETTING_WIREGUARD_SETTING_NAME, None, got)
+
+    next_one()
+
+
 def digest(req: HelperRequest) -> str:
     return hashlib.sha256(json.dumps(req, sort_keys=True).encode()).hexdigest()
 
 
 def usable_problem(state: State) -> str | None:
     """Why Proxy rules cannot be turned on, or None."""
-    if not state.proxies:
-        return "Add a proxy first"
     if state.default == DIRECT and not any(r.exit != DIRECT for r in state.rules):
-        return "Route an app through a proxy, or pick a proxy for everything else"
+        return "Route an app through a proxy or VPN, or pick one for everything else"
     return None
 
 
-def summary(state: State) -> str:
-    """'3 apps via 2 proxies', plus where everything else goes."""
-    proxied = [r for r in state.rules if r.exit != DIRECT]
-    used = {r.exit for r in proxied}
-    apps = len(proxied)
+def summary(state: State, vpns: VpnNames) -> str:
+    """'3 apps via p1, nl-ams', plus where everything else goes."""
+    routed = [r for r in state.rules if r.exit != DIRECT]
+    used = sorted({exit_name(r.exit, vpns) for r in routed})
+    apps = len(routed)
     text = (
-        f"{apps} app{'s' * (apps != 1)} via {len(used)} prox{'ies' if len(used) != 1 else 'y'}"
+        f"{apps} app{'s' * (apps != 1)} via {', '.join(used)}"
         if apps
         else "no app rules"
     )
     if state.default != DIRECT:
-        text += f", everything else via {exit_name(state, state.default)}"
+        text += f", everything else via {exit_name(state.default, vpns)}"
     return text
 
 
-def exit_label(state: State, exit_: str) -> str:
-    name = exit_name(state, exit_)
+def exit_label(state: State, exit_: str, vpns: VpnNames) -> str:
+    name = exit_name(exit_, vpns)
+    if is_vpn_exit(exit_):
+        return f"{name} (VPN)"
     check = state.checks.get(exit_)
     country = check.country if check else None
     return f"{name} ({country})" if country else name
@@ -316,8 +470,11 @@ def run_helper(
     proc.communicate_utf8_async(stdin_text, None, done)
 
 
-def apply(state: State, on_done: Callable[[str | None], None]) -> None:
-    """Write the config and (re)start sing-box; on success record the digest."""
+def apply(
+    client: NM.Client | None, state: State, on_done: Callable[[str | None], None]
+) -> None:
+    """Read the VPN exits' keys, write the config and (re)start sing-box; on
+    success record the digest."""
     req = request(state)
 
     def done(err: str | None) -> None:
@@ -326,7 +483,14 @@ def apply(state: State, on_done: Callable[[str | None], None]) -> None:
             save_state(state)
         on_done(err)
 
-    run_helper(["apply"], json.dumps(req), done)
+    def fetched(vpns: list[HelperVpn] | VpnProblem) -> None:
+        match vpns:
+            case VpnProblem() as problem:
+                on_done(str(problem))
+            case list():
+                run_helper(["apply"], json.dumps(helper_request(state, vpns)), done)
+
+    fetch_vpn_exits(client, state, fetched)
 
 
 def stop(on_done: Callable[[str | None], None]) -> None:

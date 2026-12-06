@@ -166,6 +166,10 @@ class EditHost(Protocol):
 
     def queue_sync(self) -> None: ...
 
+    def proxy_uses(self, uuid: str) -> bool: ...
+
+    def apply_proxy(self, on_done: Callable[[str | None], None]) -> None: ...
+
 
 class FieldError(ValueError):
     def __init__(self, key: str, message: str) -> None:
@@ -1792,6 +1796,8 @@ class EditPage(Gtk.Box):
             devs = self.active.get_devices() if self.active else []
             if devs:
                 self._reapply(devs[0], name)
+            elif self.app.proxy_uses(rc.get_uuid()):
+                self._apply_proxy(name)
             else:
                 self._show_msg(f"Saved {name}", ok=True)
             self.changed()
@@ -1814,6 +1820,24 @@ class EditPage(Gtk.Box):
             return
         self._fetched.add(setting)
         self._save()
+
+    def _apply_proxy(self, name: str) -> None:
+        """Proxy rules runs this WireGuard profile as an exit: restart it."""
+        remote = self.remote
+        self._show_msg(f"Saved {name}; restarting Proxy rules…")
+
+        def applied(err: str | None) -> None:
+            if remote is not self.remote:
+                return
+            if err:
+                self._show_msg(
+                    f"Saved {name}; Proxy rules did not restart: {err}", error=True
+                )
+            else:
+                self._show_msg(f"Saved {name} and applied to Proxy rules", ok=True)
+            self.app.queue_sync()
+
+        self.app.apply_proxy(applied)
 
     def _reapply(self, dev: NM.Device, name: str) -> None:
         """Apply the saved profile to the connected device without a disconnect.
