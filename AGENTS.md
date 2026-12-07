@@ -12,7 +12,7 @@ this repo provides the building blocks, dotfiles wires them up.
 ## Architecture
 
 The code is one package, `src/gtk_widgets/`. Each widget is a subpackage
-`gtk_widgets.widgets.<name>` (`claude-usage` is `claude_usage`) with:
+`gtk_widgets.widgets.<name>` (`agent-usage` is `agent_usage`) with:
 
 - `main.py` — popup UI, subclasses `WidgetPopup` from `gtk_widgets/lib/ui/widget_base.py`
 - `style.css` — CSS with `@@TOKEN@@` placeholders, rendered at runtime by `load_css()`
@@ -82,7 +82,7 @@ theme file is resolved in this order: `GTK_WIDGETS_THEME` env var, then the
 | -------------- | ----------------------------------------------------------------- |
 | `calendar`     | GTK4 calendar                                                     |
 | `settings`     | Quick settings: display (scale, brightness, night light temp; `display-brightness` CLI for keybinds) and CPU power level (EPP: the four levels intel_pstate and amd-pstate-epp take, set through `epp-helper` via polkit; the pick goes to `~/.local/state/dotfiles/epp`, and dotfiles runs `settings-epp restore` at sway startup); tiles Camera, Bluetooth, Timer below them: a click runs `widget-toggle` for that widget and closes settings (the widgets keep their own code and toggle) |
-| `claude-usage` | Claude usage: 5h session, weekly all-models, weekly per-model, next charge date |
+| `agent-usage`  | Claude and Antigravity/Gemini usage: 5h session, weekly all-models, weekly per-model, next charge date; compact waybar status with both agents |
 | `bluetooth`    | Bluetooth device manager: scan, pair, connect/disconnect          |
 | `power`        | Power menu: lock, sleep, reboot, shut down                        |
 | `translate`    | ezpick text tool (`dev.dotfiles.ezpick`): translate, fix English, dictionary via `claude` CLI |
@@ -237,13 +237,13 @@ gtk-widgets/
 │       │   ├── main.py
 │       │   ├── style.css
 │       │   └── status         # JSON: date/time with icon
-│       ├── claude_usage/
+│       ├── agent_usage/
 │       │   ├── main.py
 │       │   ├── usage.py       # Shared formatting (reset/charge dates, severity) for popup + status; UsageError
-│       │   ├── parse.py       # Models + parsers: usage answer/cache, --json report, charge cache, credentials, profile
-│       │   ├── api.py         # GET api.anthropic.com paths with Claude Code's OAuth token, errors as UsageError
+│       │   ├── parse.py       # Models + parsers: Claude + agy usage answer/cache, --json report, charge cache, credentials, profile
+│       │   ├── api.py         # GET api.anthropic.com paths with Claude Code's OAuth token + agy usage --json, errors as UsageError
 │       │   ├── style.css
-│       │   └── status.py      # JSON: usage percentages, reset times
+│       │   └── status.py      # JSON: compact bar text, tooltip, combined --json report
 │       ├── settings/
 │       │   ├── main.py
 │       │   ├── brightness.py  # Backend (backlight/DDC on a cached bus) + CLI: display-brightness up|down|set|get

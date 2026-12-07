@@ -1,4 +1,4 @@
-"""Formatting shared by the claude-usage popup and its status script."""
+"""Formatting shared by the agent-usage popup and its status script."""
 
 import calendar
 from datetime import UTC, date, datetime, time
@@ -21,6 +21,14 @@ def format_reset_relative(iso_str: str) -> str:
     if total_hours > 0:
         return f"{total_hours}h {minutes}m"
     return f"{minutes}m"
+
+
+def format_reset_compact(iso_str: str) -> str:
+    """Reset time as a compact h:mm duration for waybar: '2:15', '0:45', or '0:00'."""
+    delta = datetime.fromisoformat(iso_str) - datetime.now(UTC)
+    total_minutes = max(0, int(delta.total_seconds() / 60))
+    hours, minutes = divmod(total_minutes, 60)
+    return f"{hours}:{minutes:02d}"
 
 
 def format_reset_absolute(iso_str: str) -> str:

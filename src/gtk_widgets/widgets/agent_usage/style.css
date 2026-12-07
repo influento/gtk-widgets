@@ -9,6 +9,29 @@
   color: @@BLUE@@;
 }
 
+.usage-section-icon {
+  font-family: "Noto Sans Symbols 2", "JetBrainsMono Nerd Font", monospace;
+  font-size: 18px;
+}
+
+.usage-section-title {
+  font-size: 12px;
+  font-weight: bold;
+  color: @@SUBTEXT1@@;
+}
+
+.section-claude {
+  color: @@PEACH@@;
+}
+
+.section-gemini {
+  color: @@BLUE@@;
+}
+
+.section-other {
+  color: @@MAUVE@@;
+}
+
 .refresh-button {
   background: transparent;
   border: none;

@@ -66,3 +66,8 @@
   when it has none). Idea: let the user set other DNS servers (public ones, through
   the tunnel) per exit, measure each one's lookup time through the tunnel, and
   pick the fastest. The user's idea (2026-12-06).
+- **agent-usage: fix Claude next-charge date and add one for Gemini/Antigravity.**
+  Claude's next-charge section in the popup does not work reliably and is currently
+  hidden inside the Claude section (`SHOW_CHARGE_SECTION = False`). Consider fixing
+  the Claude billing/next-charge flow and implementing a corresponding next-charge
+  date for Antigravity/Gemini in its own section. Asked for by the user (2026-12-07).

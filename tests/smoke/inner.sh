@@ -60,7 +60,7 @@ run_for() {
 }
 
 say "## popups: direct run (4 s), screenshot, then widget-toggle on/off"
-for w in audio bluetooth calendar claude-usage network power settings timer translate usb; do
+for w in agent-usage audio bluetooth calendar network power settings timer translate usb; do
   log="${logs}/${w}.log"
   timeout -s TERM 4 "${HOME}/.local/bin/${w}" > "${log}" 2>&1 < /dev/null &
   tpid=$!
@@ -89,7 +89,7 @@ for w in audio bluetooth calendar claude-usage network power settings timer tran
 done
 
 say "## status scripts (first line must be JSON)"
-for s in bluetooth calendar claude-usage network power settings timer usb; do
+for s in agent-usage bluetooth calendar network power settings timer usb; do
   log="${logs}/${s}-status.log"
   line="$(timeout 6 "${s}-status" 2> "${log}" | head -1 || true)"
   if python3 -c 'import json,sys; json.loads(sys.argv[1])' "${line}" 2>/dev/null && clean "${log}"; then
@@ -98,8 +98,8 @@ for s in bluetooth calendar claude-usage network power settings timer usb; do
     say "status ${s}-status: FAILED (line: ${line})"
   fi
 done
-run_for claude-usage-status-refresh 20 "0" claude-usage-status --refresh-cache
-run_for claude-usage-status-json 20 "0" claude-usage-status --json
+run_for agent-usage-status-refresh 20 "0" agent-usage-status --refresh-cache
+run_for agent-usage-status-json 20 "0" agent-usage-status --json
 
 say "## other commands"
 run_for display-brightness-get 20 "0 1" display-brightness get

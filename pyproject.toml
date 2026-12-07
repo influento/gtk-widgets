@@ -15,13 +15,13 @@ dependencies = [
 # ~/.local/bin; the bash status scripts beside the widgets are linked as
 # <widget>-status.
 [project.scripts]
+agent-usage = "gtk_widgets.widgets.agent_usage.main:main"
+agent-usage-status = "gtk_widgets.widgets.agent_usage.status:main"
 audio = "gtk_widgets.widgets.audio.main:main"
 audio-lights = "gtk_widgets.widgets.audio.lightsd:main"
 bluetooth = "gtk_widgets.widgets.bluetooth.main:main"
 calendar = "gtk_widgets.widgets.calendar.main:main"
 capture = "gtk_widgets.widgets.capture.main:main"
-claude-usage = "gtk_widgets.widgets.claude_usage.main:main"
-claude-usage-status = "gtk_widgets.widgets.claude_usage.status:main"
 display-brightness = "gtk_widgets.widgets.settings.brightness:main"
 launcher = "gtk_widgets.widgets.launcher.main:main"
 launcher-clipboard = "gtk_widgets.widgets.launcher.clipboard:main"

@@ -1,4 +1,4 @@
-"""Claude's API answers, this widget's cache files and the status script's
+"""Claude and Antigravity usage answers, cache files, and the status script's
 --json output: their models and parsers.
 
 Times and dates are checked here but kept as the text they came in, so
@@ -6,7 +6,7 @@ Times and dates are checked here but kept as the text they came in, so
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from gtk_widgets.lib.parse import (
@@ -19,7 +19,8 @@ from gtk_widgets.lib.parse import (
     as_str_or_none,
     is_object,
 )
-from gtk_widgets.widgets.claude_usage.usage import UsageError
+from gtk_widgets.widgets.agent_usage.usage import UsageError
+from gtk_widgets.widgets.agent_usage.usage import severity as calc_severity
 
 # Before the `limits` array: (key, kind, short, label)
 LEGACY_WINDOWS = [
@@ -62,12 +63,32 @@ class Spend:
 
 
 @dataclass(frozen=True, slots=True)
+class AgyGroup:
+    """One model group from `agy usage --json` (e.g. Gemini Models)."""
+
+    name: str
+    windows: list[Window]
+
+
+@dataclass(frozen=True, slots=True)
+class AgyUsage:
+    """Antigravity usage answer, or the cache of it."""
+
+    groups: list[AgyGroup]
+    raw: Mapping[str, object]
+    cached_at: float  # 0 when not from the cache
+
+
+@dataclass(frozen=True, slots=True)
 class Report:
     """What the popup shows: the status script's --json output."""
 
     windows: list[Window]
     spend: Spend | None
     next_charge_date: str | None  # YYYY-MM-DD
+    claude_error: str | None = None
+    agy_groups: list[AgyGroup] = field(default_factory=list)
+    agy_error: str | None = None
     plan_changed: bool = False
 
 
@@ -300,6 +321,123 @@ def _spend(value: object) -> Spend | ParseError | None:
     return Spend(minor / (10**exponent), currency, cap)
 
 
+def _agy_window_order(window: Window) -> int:
+    if window.kind == "session":
+        return 0
+    if window.kind == "weekly_all":
+        return 1
+    return 2
+
+
+def _agy_bucket(bucket: object, path: str) -> Window | ParseError:
+    if not is_object(bucket):
+        return ParseError(f"{path}: not an object")
+    match (
+        as_str(bucket.get("window"), f"{path}.window"),
+        as_str_or_none(bucket.get("name"), f"{path}.name"),
+        as_float(bucket.get("remaining_fraction"), f"{path}.remaining_fraction"),
+        _time(bucket.get("reset_time"), f"{path}.reset_time"),
+    ):
+        case (
+            str() as win_type,
+            (str() | None) as name,
+            float() as remaining,
+            (str() | None) as reset_time,
+        ):
+            percent = max(0.0, min(100.0, (1.0 - remaining) * 100.0))
+            if reset_time and datetime.fromisoformat(reset_time).year <= 1970:
+                reset_time = None
+            if win_type == "5h":
+                kind, short, label = "session", "5h", "Current session"
+            elif win_type == "weekly":
+                kind, short, label = "weekly_all", "7d", "Weekly"
+            else:
+                kind = win_type
+                short = win_type
+                label = name or win_type
+            return Window(
+                kind=kind,
+                short=short,
+                label=label,
+                percent=percent,
+                resets_at=reset_time,
+                severity=calc_severity(percent),
+                is_active=reset_time is not None,
+            )
+        case fields:
+            return next(f for f in fields if isinstance(f, ParseError))
+
+
+def _agy_group(group: object, path: str) -> AgyGroup | ParseError:
+    if not is_object(group):
+        return ParseError(f"{path}: not an object")
+    name = as_str(group.get("name"), f"{path}.name")
+    if isinstance(name, ParseError):
+        return name
+    buckets = as_array(group.get("buckets"), f"{path}.buckets")
+    if isinstance(buckets, ParseError):
+        return buckets
+    windows: list[Window] = []
+    for i, bucket in enumerate(buckets):
+        match _agy_bucket(bucket, f"{path}.buckets[{i}]"):
+            case ParseError() as e:
+                return e
+            case window:
+                windows.append(window)
+    windows.sort(key=_agy_window_order)
+    return AgyGroup(name, windows)
+
+
+def parse_agy_usage(data: object) -> AgyUsage | ParseError:
+    """`agy usage --json` output, or its cache (the answer plus _cached_at)."""
+    if not is_object(data):
+        return ParseError("not an object")
+    cached_at = as_float(data.get("_cached_at", 0), "._cached_at")
+    if isinstance(cached_at, ParseError):
+        return cached_at
+    status = as_str_or_none(data.get("status"), ".status")
+    if isinstance(status, ParseError):
+        return status
+    if status is not None and status != "SUCCESS":
+        return ParseError(f"status is {status}")
+    command = data.get("command")
+    if not is_object(command):
+        return ParseError(".command: not an object")
+    cmd_data = command.get("data")
+    if not is_object(cmd_data):
+        return ParseError(".command.data: not an object")
+    groups_data = as_array(cmd_data.get("groups"), ".command.data.groups")
+    if isinstance(groups_data, ParseError):
+        return groups_data
+    groups: list[AgyGroup] = []
+    for i, item in enumerate(groups_data):
+        match _agy_group(item, f".command.data.groups[{i}]"):
+            case ParseError() as e:
+                return e
+            case group:
+                groups.append(group)
+    return AgyUsage(groups, data, cached_at)
+
+
+def _report_agy_group(value: object, path: str) -> AgyGroup | ParseError:
+    if not is_object(value):
+        return ParseError(f"{path}: not an object")
+    name = as_str(value.get("name"), f"{path}.name")
+    if isinstance(name, ParseError):
+        return name
+    windows_data = as_array(value.get("windows"), f"{path}.windows")
+    if isinstance(windows_data, ParseError):
+        return windows_data
+    windows: list[Window] = []
+    for i, item in enumerate(windows_data):
+        match _window(item, f"{path}.windows[{i}]"):
+            case ParseError() as e:
+                return e
+            case window:
+                windows.append(window)
+    return AgyGroup(name, windows)
+
+
 def parse_report(data: object) -> Report | UsageError | ParseError:
     """The status script's --json output; its {"error": ...} is a UsageError."""
     if not is_object(data):
@@ -316,12 +454,36 @@ def parse_report(data: object) -> Report | UsageError | ParseError:
                 return e
             case window:
                 windows.append(window)
+    agy_groups_data = as_array(data.get("agy_groups"), ".agy_groups")
+    if isinstance(agy_groups_data, ParseError):
+        return agy_groups_data
+    agy_groups: list[AgyGroup] = []
+    for i, value in enumerate(agy_groups_data):
+        match _report_agy_group(value, f".agy_groups[{i}]"):
+            case ParseError() as e:
+                return e
+            case group:
+                agy_groups.append(group)
     match (
         _spend(data.get("spend")),
         _date(data.get("next_charge_date") or None, ".next_charge_date"),
+        as_str_or_none(data.get("claude_error"), ".claude_error"),
+        as_str_or_none(data.get("agy_error"), ".agy_error"),
     ):
-        case (Spend() | None) as spend, (str() | None) as charge_date:
-            return Report(windows, spend, charge_date)
+        case (
+            (Spend() | None) as spend,
+            (str() | None) as charge_date,
+            (str() | None) as claude_error,
+            (str() | None) as agy_error,
+        ):
+            return Report(
+                windows=windows,
+                spend=spend,
+                next_charge_date=charge_date,
+                claude_error=claude_error,
+                agy_groups=agy_groups,
+                agy_error=agy_error,
+            )
         case fields:
             return next(f for f in fields if isinstance(f, ParseError))
 

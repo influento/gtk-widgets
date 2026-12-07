@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude usage popup — GTK4 widget showing subscription utilization with progress bars."""
+"""Agent usage popup — GTK4 widget showing Claude and Antigravity utilization."""
 
 import json
 import subprocess
@@ -8,13 +8,15 @@ from typing import override
 
 from gi.repository import GLib
 
+from gtk_widgets.lib.files import replace_text
 from gtk_widgets.lib.parse import ParseError
 from gtk_widgets.lib.paths import module_child
 from gtk_widgets.lib.ui.background import in_background
 from gtk_widgets.lib.ui.copy_label import copyable
 from gtk_widgets.lib.ui.widget_base import Gtk, WidgetPopup
-from gtk_widgets.widgets.claude_usage import api, status
-from gtk_widgets.widgets.claude_usage.parse import (
+from gtk_widgets.widgets.agent_usage import api, status
+from gtk_widgets.widgets.agent_usage.parse import (
+    AgyGroup,
     ChargeCache,
     Org,
     Report,
@@ -24,7 +26,7 @@ from gtk_widgets.widgets.claude_usage.parse import (
     parse_profile,
     parse_report,
 )
-from gtk_widgets.widgets.claude_usage.usage import (
+from gtk_widgets.widgets.agent_usage.usage import (
     UsageError,
     describe_charge_date,
     describe_reset,
@@ -32,10 +34,12 @@ from gtk_widgets.widgets.claude_usage.usage import (
 )
 
 PLAN_CHECK_TIMEOUT_S = 3  # the plan check runs before the popup renders
+REFRESH_ICON = "\U000f0453"  # 󰑓 (nf-md-refresh)
+SHOW_CHARGE_SECTION = False  # hidden until Claude billing check is fixed + Gemini added
 
 
 def fetch_data(*, force: bool = False) -> Report | UsageError:
-    """Call claude-usage --json and return parsed data."""
+    """Call agent-usage-status --json and return parsed data."""
     cmd, env = module_child(status.__name__)
     cmd.append("--json")
     if force:
@@ -77,7 +81,7 @@ def fetch_profile(timeout: float = 10) -> Org | UsageError:
 def save_cache(cache: ChargeCache) -> UsageError | None:
     fields = {k: v for k, v in asdict(cache).items() if v is not None}
     try:
-        status.SUBSCRIPTION_CACHE.write_text(json.dumps(fields))
+        _ = replace_text(status.SUBSCRIPTION_CACHE, json.dumps(fields))
     except OSError as e:
         return UsageError(str(e))
     return None
@@ -119,9 +123,9 @@ def plan_unchanged() -> bool | UsageError:
     return save_cache(replace(cache, next_charge_date=None, plan=None)) or False
 
 
-class ClaudeUsagePopup(WidgetPopup):
+class AgentUsagePopup(WidgetPopup):
     def __init__(self) -> None:
-        super().__init__(application_id="dev.dotfiles.claude-usage")
+        super().__init__(application_id="dev.dotfiles.agent-usage")
         self._generation = 0  # bumps on every rebuild so stale fetches are dropped
 
     @override
@@ -138,16 +142,16 @@ class ClaudeUsagePopup(WidgetPopup):
 
         # Title row with refresh button
         title_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        title = Gtk.Label(label="Claude Usage")
+        title = Gtk.Label(label="Agent Usage")
         title.add_css_class("usage-title")
         title.set_hexpand(True)
         title.set_halign(Gtk.Align.START)
         title_row.append(title)
 
-        refresh_btn = Gtk.Button(label="󰑓")
+        refresh_btn = Gtk.Button(label=REFRESH_ICON)
         refresh_btn.add_css_class("refresh-button")
         refresh_btn.set_tooltip_text("Refresh usage data")
-        refresh_btn.connect("clicked", self._on_refresh)
+        _ = refresh_btn.connect("clicked", self._on_refresh)
         title_row.append(refresh_btn)
 
         self._container.append(title_row)
@@ -164,12 +168,13 @@ class ClaudeUsagePopup(WidgetPopup):
             result = fetch_data(force=force)
             # offline or no credentials (a UsageError): keep the date
             if (
-                isinstance(result, Report)
+                SHOW_CHARGE_SECTION
+                and isinstance(result, Report)
                 and result.next_charge_date
                 and plan_unchanged() is False
             ):
                 result = replace(result, next_charge_date=None, plan_changed=True)
-            GLib.idle_add(self._render_data, generation, loading, result)
+            _ = GLib.idle_add(self._render_data, generation, loading, result)
 
         in_background(
             worker,
@@ -188,23 +193,103 @@ class ClaudeUsagePopup(WidgetPopup):
         self._container.remove(loading)
         match result:
             case UsageError() as e:
-                self._show_error(str(e))
-            case Report(windows=[]):
-                self._show_error("no usage windows in response")
+                self._show_error(f"Failed to fetch usage data: {e}")
             case Report() as report:
-                for window in report.windows:
-                    self._build_window_row(self._container, window)
-                self._build_spend_row(self._container, report.spend)
-                self._build_charge_section(self._container, report)
+                self._build_claude_section(self._container, report)
+                self._build_agy_section(self._container, report)
         return GLib.SOURCE_REMOVE
 
-    def _show_error(self, error: str) -> None:
-        error_label = Gtk.Label(label=f"Failed to fetch usage data: {error}")
+    def _show_error(self, message: str) -> None:
+        error_label = Gtk.Label(label=message)
         error_label.add_css_class("usage-error")
         error_label.set_wrap(True)
         error_label.set_max_width_chars(40)
+        error_label.set_halign(Gtk.Align.START)
         copyable(error_label)
         self._container.append(error_label)
+
+    def _build_section_header(
+        self,
+        container: Gtk.Box,
+        text: str,
+        *,
+        icon: str | None = None,
+        css_class: str | None = None,
+    ) -> None:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        row.set_halign(Gtk.Align.START)
+        if icon:
+            icon_label = Gtk.Label(label=icon)
+            icon_label.add_css_class("usage-section-icon")
+            if css_class:
+                icon_label.add_css_class(css_class)
+            icon_label.set_valign(Gtk.Align.CENTER)
+            row.append(icon_label)
+        header = Gtk.Label(label=text)
+        header.add_css_class("usage-section-title")
+        if css_class:
+            header.add_css_class(css_class)
+        header.set_valign(Gtk.Align.CENTER)
+        row.append(header)
+        container.append(row)
+
+    def _build_claude_section(self, container: Gtk.Box, report: Report) -> None:
+        self._build_section_header(
+            container, "Claude", icon=status.CLAUDE_ICON, css_class="section-claude"
+        )
+        if report.claude_error:
+            self._show_error(report.claude_error)
+            return
+        if not report.windows:
+            self._show_error("no Claude usage windows in response")
+            return
+        for window in report.windows:
+            self._build_window_row(container, window)
+        self._build_spend_row(container, report.spend)
+        if SHOW_CHARGE_SECTION:
+            self._build_charge_section(container, report)
+
+    def _build_agy_section(self, container: Gtk.Box, report: Report) -> None:
+        separator = Gtk.Separator()
+        separator.add_css_class("usage-separator")
+        container.append(separator)
+
+        if report.agy_error:
+            self._build_section_header(
+                container,
+                "Antigravity",
+                icon=status.GEMINI_ICON,
+                css_class="section-gemini",
+            )
+            self._show_error(report.agy_error)
+            return
+        if not report.agy_groups:
+            self._build_section_header(
+                container,
+                "Antigravity",
+                icon=status.GEMINI_ICON,
+                css_class="section-gemini",
+            )
+            self._show_error("no Antigravity usage windows in response")
+            return
+
+        for idx, group in enumerate(report.agy_groups):
+            if idx > 0:
+                sub_sep = Gtk.Separator()
+                sub_sep.add_css_class("usage-separator")
+                container.append(sub_sep)
+            self._build_agy_group(container, group)
+
+    def _build_agy_group(self, container: Gtk.Box, group: AgyGroup) -> None:
+        is_gemini = group.name == status.GEMINI_GROUP_NAME
+        self._build_section_header(
+            container,
+            group.name,
+            icon=status.GEMINI_ICON if is_gemini else None,
+            css_class="section-gemini" if is_gemini else "section-other",
+        )
+        for window in group.windows:
+            self._build_window_row(container, window)
 
     def _build_window_row(self, container: Gtk.Box, window: Window) -> None:
         """Build a labeled progress bar row for one usage window."""
@@ -284,12 +369,12 @@ class ClaudeUsagePopup(WidgetPopup):
         self._session_entry.add_css_class("session-entry")
         self._session_entry.set_hexpand(True)
         self._session_entry.set_visibility(False)
-        self._session_entry.connect("activate", self._on_submit)
+        _ = self._session_entry.connect("activate", self._on_submit)
         input_row.append(self._session_entry)
 
         self._submit_btn = Gtk.Button(label="save")
         self._submit_btn.add_css_class("session-button")
-        self._submit_btn.connect("clicked", self._on_submit)
+        _ = self._submit_btn.connect("clicked", self._on_submit)
         input_row.append(self._submit_btn)
 
         container.append(input_row)
@@ -308,7 +393,7 @@ class ClaudeUsagePopup(WidgetPopup):
         self._set_session_status("fetching…", None)
 
         def worker() -> None:
-            GLib.idle_add(self._on_submit_done, save_subscription(session_key))
+            _ = GLib.idle_add(self._on_submit_done, save_subscription(session_key))
 
         in_background(worker, lambda msg: self._on_submit_done(UsageError(msg)))
 
@@ -338,4 +423,4 @@ class ClaudeUsagePopup(WidgetPopup):
 
 
 def main() -> int:
-    return ClaudeUsagePopup().run()
+    return AgentUsagePopup().run()

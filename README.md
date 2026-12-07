@@ -8,7 +8,7 @@ GTK4 popup widgets for Sway (Wayland), themed with Catppuccin Mocha.
 | -------------- | ---------------------------------------------------------- |
 | `calendar`     | GTK4 calendar                                              |
 | `settings`     | Quick settings: display (scale, brightness, night light; `display-brightness` CLI for keybinds) and CPU power level (EPP, root helper via polkit; `settings-epp restore` sets the stored pick again at startup) |
-| `claude-usage` | Claude subscription usage with progress bars               |
+| `agent-usage`  | Claude and Antigravity/Gemini usage with progress bars     |
 | `bluetooth`    | Bluetooth device manager: scan, pair, connect/disconnect   |
 | `power`        | Power menu: lock, sleep, reboot, shut down                 |
 | `translate`    | ezpick text tool: translate, fix English, dictionary (via `claude` CLI) |
@@ -65,7 +65,7 @@ The popup is toggled via `widget-toggle <name>` on click.
 | -------------- | --------------------- | -------- | ---------------------------- |
 | `calendar`     | `calendar-status`     | 60       | `widget-toggle calendar`     |
 | `bluetooth`    | `bluetooth-status`    | 5        | `widget-toggle bluetooth`    |
-| `claude-usage` | `claude-usage-status` | 600      | `widget-toggle claude-usage` |
+| `agent-usage`  | `agent-usage-status`  | 600      | `widget-toggle agent-usage`  |
 | `settings`     | `settings-status`     | once     | `widget-toggle settings`     |
 | `power`        | `power-status`        | once     | `widget-toggle power`        |
 | `usb`          | `usb-status`          | 3        | `widget-toggle usb`          |
