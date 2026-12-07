@@ -22,9 +22,14 @@ def workshop_conf(root: Path) -> dict[str, str]:
     """A byte that is not UTF-8 is kept (surrogateescape), as legacy() keeps it: a glob names the path's own
     bytes, and a stray byte in a comment breaks nothing."""
     conf: dict[str, str] = {}
-    try:
-        data = (root / ".claude" / "workshop.conf").read_bytes()
-    except OSError:
+    data: bytes | None = None
+    for rel in (Path(".workshop/workshop.conf"), Path(".claude/workshop.conf")):
+        try:
+            data = (root / rel).read_bytes()
+            break
+        except OSError:
+            continue
+    if data is None:
         return conf
     for raw in data.decode("utf-8", "surrogateescape").split("\n"):
         line = raw.strip()

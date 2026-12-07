@@ -1,0 +1,21 @@
+{
+  "lock": [],
+  "ask": [
+    ".workshop/guard.json",
+    ".agents/hooks.json",
+    ".agents/hooks/workshop-guard.py",
+    ".workshop/workshop.conf",
+    ".claude/workshop.conf",
+    "ruff.toml",
+    "pyrightconfig.json",
+    "pytest.toml",
+    "py-gate/",
+    "pyproject.toml",
+    "uv.lock"
+  ],
+  "deny_cmd": [
+    "uv add",
+    "pip install"
+  ],
+  "ask_cmd": []
+}

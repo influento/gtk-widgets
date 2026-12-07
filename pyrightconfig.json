@@ -11,6 +11,8 @@
     "workbench/**",
     ".worktrees/**",
     "src/gtk_widgets/lib/pulsectl/*.py",
-    "stubs/nm-stubs/src/**"
+    "stubs/nm-stubs/src/**",
+    ".agents/skills/**",
+    ".agents/hooks/**"
   ]
 }
