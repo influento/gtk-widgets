@@ -17,5 +17,8 @@
     "uv add",
     "pip install"
   ],
-  "ask_cmd": []
+  "ask_cmd": [
+    "stack add",
+    "stack rm"
+  ]
 }
