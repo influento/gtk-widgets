@@ -37,7 +37,9 @@
       "Edit(/.claude/hooks/workbench-review)",
       "Bash(pip install *)",
       "Edit(/.claude/rules/workshop.md)",
-      "Edit(/.claude/rules/workshop-tests.md)"
+      "Edit(/.claude/rules/workshop-tests.md)",
+      "Edit(/.agents/rules/workbench.md)",
+      "Edit(/.agents/agents/wb-reviewer.md)"
     ],
     "ask": [
       "Bash(stack add *)",
