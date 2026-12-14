@@ -64,6 +64,8 @@
 .muted .status, .muted .icon { color: @@YELLOW@@; }
 .error .status, .error .icon, .error .text { color: @@RED@@; }
 .done .status, .done .icon { color: @@GREEN@@; }
+.copied .status, .copied .icon { color: @@PEACH@@; }
+.notice .status { color: @@TEXT@@; }
 
 .text {
   line-height: 20px;

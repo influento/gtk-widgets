@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -33,9 +33,20 @@ DRAG_STEPS = 20
 CREATE_POINTER = 0
 MOTION_ABSOLUTE, BUTTON, FRAME, DESTROY = 1, 2, 4, 8
 PRESSED, RELEASED = 1, 0
-TARGET = {"kind": "window", "label": "Ghostty", "id": "4"}
+TARGET: Mapping[str, str | int | bool] = {
+    "kind": "window",
+    "label": "Ghostty",
+    "id": "4",
+}
+LOCKED: Mapping[str, str | int | bool] = {
+    "kind": "tmux",
+    "label": "voice-claude",
+    "id": "%109",
+    "locked": True,
+}
+LOCK = "\U000f033e"  # main.GLYPH_LOCK
 # a value in state.json, as voice-status writes it
-type Field = str | int | bool | dict[str, str] | None
+type Field = str | int | bool | Mapping[str, str | int | bool] | None
 
 
 class Voice:
@@ -305,6 +316,61 @@ def test_a_draft_with_no_final_hides_without_pasted(
     voice.state("idle")
     assert pump(lambda: statuses.append(overlay.label("status")) or not overlay.visible)
     assert "Pasted" not in statuses
+
+
+def test_a_locked_target_shows_the_lock(voice: Voice, overlay: Shown) -> None:
+    voice.state("recording", int(time.time()), target=LOCKED)
+    assert pump(lambda: overlay.visible)
+    assert overlay.label("target") == f"{LOCK} → voice-claude"
+
+
+def test_sent_shows_where_it_went(voice: Voice, overlay: Shown) -> None:
+    voice.state("recording", int(time.time()), target=LOCKED)
+    voice.event("final", "check the build")
+    assert pump(lambda: overlay.visible)
+    voice.state("transcribing", int(time.time()), target=LOCKED)
+    assert pump(lambda: overlay.label("status") == "Finalizing…")
+    shown = time.monotonic()
+    voice.state("idle", delivered="sent", target=LOCKED)
+    assert pump(lambda: overlay.label("status") == "Sent")
+    assert overlay.label("target") == f"{LOCK} → voice-claude"
+    assert pump(lambda: not overlay.visible, timeout=2.5)
+    assert time.monotonic() - shown > 1.0  # long enough to read
+
+
+def test_copied_shows_why(voice: Voice, overlay: Shown) -> None:
+    voice.state("recording", int(time.time()), target=LOCKED)
+    voice.event("final", "check the build")
+    assert pump(lambda: overlay.visible)
+    voice.state("idle", delivered="copied", detail="voice-claude not reachable")
+    assert pump(lambda: overlay.label("status") == "Copied")
+    assert overlay.label("text") == "voice-claude not reachable"
+    assert pump(lambda: not overlay.visible, timeout=2.5)
+
+
+def test_a_notice_shows_briefly_while_idle(voice: Voice, overlay: Shown) -> None:
+    now_ms = int(time.time() * 1000)
+    voice.state("idle", notice={"text": "🔒 voice-claude", "at": now_ms})
+    assert pump(lambda: overlay.visible)
+    assert overlay.label("status") == "🔒 voice-claude"
+    text_area = overlay.widget("text").get_parent()
+    assert text_area is not None
+    assert not text_area.get_visible()
+    assert overlay.label("target") == ""
+    voice.state("idle", notice={"text": "Unlocked", "at": now_ms + 1})
+    assert pump(lambda: overlay.label("status") == "Unlocked")
+    assert pump(lambda: not overlay.visible, timeout=2.5)
+
+
+def test_an_old_notice_is_not_shown_at_start(tmp_path: Path, voice: Voice) -> None:
+    old_ms = int(time.time() * 1000) - 60_000
+    voice.state("idle", notice={"text": "Unlocked", "at": old_ms})
+    app = start(voice.dir, tmp_path / "place.json")
+    try:
+        assert not pump(lambda: Shown(app).visible, timeout=0.5)
+    finally:
+        for window in app.get_windows():
+            window.destroy()
 
 
 def test_hides_when_the_dictation_process_dies(voice: Voice, overlay: Shown) -> None:

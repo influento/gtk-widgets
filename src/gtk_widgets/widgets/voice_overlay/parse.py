@@ -9,17 +9,29 @@ from gtk_widgets.lib.parse import (
     as_bool,
     as_int,
     as_str,
+    as_str_or_none,
     is_object,
 )
 
 type Phase = Literal["idle", "recording", "transcribing", "error"]
 type TargetKind = Literal["window", "tmux", "command"]
+# how voice handed the text over at the end of a dictation
+type Delivery = Literal["pasted", "sent", "copied"]
 
 
 @dataclass(slots=True, frozen=True)
 class Target:
     kind: TargetKind
     label: str
+    locked: bool = False  # the user locked it: dictations go there, whatever has focus
+
+
+@dataclass(slots=True, frozen=True)
+class Notice:
+    """A short message without a state change, such as a lock toggled."""
+
+    text: str
+    at: int  # epoch milliseconds; a new notice has a larger one
 
 
 @dataclass(slots=True, frozen=True)
@@ -32,6 +44,8 @@ class VoiceState:
     detail: str
     muted: bool
     target: Target | None
+    delivered: Delivery | None = None  # on the idle write that ends a dictation
+    notice: Notice | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -61,13 +75,49 @@ def _parse_target(data: object) -> Target | ParseError | None:
     match (
         as_str(data.get("kind"), ".target.kind"),
         as_str(data.get("label"), ".target.label"),
+        as_bool(data.get("locked", False), ".target.locked"),
     ):
-        case (("window" | "tmux" | "command") as kind, str() as label):
-            return Target(kind, label)
-        case (ParseError() as e, _) | (_, ParseError() as e):
+        case (
+            ("window" | "tmux" | "command") as kind,
+            str() as label,
+            bool() as locked,
+        ):
+            return Target(kind, label, locked)
+        case (
+            (ParseError() as e, _, _)
+            | (_, ParseError() as e, _)
+            | (_, _, ParseError() as e)
+        ):
             return e
         case _:
             return ParseError(".target.kind: not window, tmux or command")
+
+
+def _parse_delivered(data: object) -> Delivery | ParseError | None:
+    match as_str_or_none(data, ".delivered"):
+        case ("pasted" | "sent" | "copied") as delivered:
+            return delivered
+        case None:
+            return None
+        case ParseError() as e:
+            return e
+        case _:
+            return ParseError(".delivered: not pasted, sent or copied")
+
+
+def _parse_notice(data: object) -> Notice | ParseError | None:
+    if data is None:
+        return None
+    if not is_object(data):
+        return ParseError(".notice: not an object")
+    match (
+        as_str(data.get("text"), ".notice.text"),
+        as_int(data.get("at"), ".notice.at"),
+    ):
+        case (str() as text, int() as at):
+            return Notice(text, at)
+        case (ParseError() as e, _) | (_, ParseError() as e):
+            return e
 
 
 def parse_state(data: object) -> VoiceState | ParseError:
@@ -80,6 +130,8 @@ def parse_state(data: object) -> VoiceState | ParseError:
         as_str(data.get("detail", ""), ".detail"),
         as_bool(data.get("muted", False), ".muted"),
         _parse_target(data.get("target")),
+        _parse_delivered(data.get("delivered")),
+        _parse_notice(data.get("notice")),
     ):
         case (
             ("idle" | "recording" | "transcribing" | "error") as state,
@@ -88,8 +140,12 @@ def parse_state(data: object) -> VoiceState | ParseError:
             str() as detail,
             bool() as muted,
             (Target() | None) as target,
+            (("pasted" | "sent" | "copied") | None) as delivered,
+            (Notice() | None) as notice,
         ):
-            return VoiceState(state, since, pid, detail, muted, target)
+            return VoiceState(
+                state, since, pid, detail, muted, target, delivered, notice
+            )
         case fields:
             return next(
                 (f for f in fields if isinstance(f, ParseError)),

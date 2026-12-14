@@ -40,11 +40,18 @@ TEXT_LINES = 3
 # (style.css), and the box spacing between them
 PILL_CHROME = 2 * 16 + 2 + 12
 PASTED_MS = 400
+# sent or copied: the text went where the user may not be looking
+DELIVERED_MS = 1500
 ERROR_MS = 3000
+NOTICE_MS = 1500
+# a notice older than this at startup is the last session's: not shown
+NOTICE_FRESH_MS = 3000
 
 GLYPH_WARN = "\U000f036d"  # nf-md-microphone_off
 GLYPH_ERROR = "\U000f0159"  # nf-md-close_circle
 GLYPH_DONE = "\U000f012c"  # nf-md-check
+GLYPH_COPIED = "\U000f018f"  # nf-md-content_copy
+GLYPH_LOCK = "\U000f033e"  # nf-md-lock
 
 
 class Overlay(Gtk.Application):
@@ -66,6 +73,7 @@ class Overlay(Gtk.Application):
         # the dictation's start: voice moves `since` at every state change
         # (a mute, an unmute), and the timer must not restart then
         self._started = 0
+        self._notice_at = 0  # the last notice shown
         self._monitor: Gio.FileMonitor | None = None
 
     @override
@@ -150,6 +158,7 @@ class Overlay(Gtk.Application):
         self._fade.add_css_class("fade")
         text_area = Gtk.Overlay(child=self._text, hexpand=True)
         text_area.add_overlay(self._fade)
+        self._text_area = text_area
 
         pill = Gtk.Box(spacing=12)
         pill.add_css_class("pill")
@@ -285,15 +294,15 @@ class Overlay(Gtk.Application):
             return
         match state.state:
             case "idle" if self._shown in ("recording", "muted", "transcribing"):
-                # voice pastes only final text, and goes idle without pasting
-                # when it heard no speech
-                if self._transcript.committed:
-                    self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
-                else:
-                    self._cancel_hide()
-                    _ = self._hide()
+                self._show_end(state)
+            case "idle" if self._new_notice(state):
+                self._cancel_hide()
+                self._shown = None  # a second notice gets its own time
+                self._show(
+                    "notice", None, state.notice.text if state.notice else "", NOTICE_MS
+                )
             case "idle":
-                pass  # hidden, or an error or "Pasted" runs out its time
+                pass  # hidden, or what it shows runs out its time
             case "recording" if state.muted:
                 self._show("muted", GLYPH_WARN, "Mic silent — muted?")
             case "recording":
@@ -305,11 +314,45 @@ class Overlay(Gtk.Application):
         self._set_ticking(on=self._shown in ("recording", "muted", "transcribing"))
         if self._shown is None:
             return
+        self._text_area.set_visible(self._shown != "notice")
         self._set_text(state)
         self._place()
-        target = state.target if self._shown != "error" else None
+        self._set_target(state)
+
+    def _show_end(self, state: VoiceState) -> None:
+        """The dictation ended: how voice handed its text over."""
+        match state.delivered:
+            case "pasted":
+                self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
+            case "sent":
+                self._show("done", GLYPH_DONE, "Sent", DELIVERED_MS)
+            case "copied":
+                self._show("copied", GLYPH_COPIED, "Copied", DELIVERED_MS)
+            # a voice that doesn't say: it pastes only final text, and
+            # goes idle without pasting when it heard no speech
+            case None if self._transcript.committed:
+                self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
+            case None:
+                self._cancel_hide()
+                _ = self._hide()
+
+    def _set_target(self, state: VoiceState) -> None:
+        target = state.target if self._shown not in ("error", "notice") else None
         self._target.set_visible(target is not None)
-        self._target.set_label(f"→ {target.label}" if target else "")
+        match target:
+            case None:
+                self._target.set_label("")
+            case _ if target.locked:
+                self._target.set_label(f"{GLYPH_LOCK} → {target.label}")
+            case _:
+                self._target.set_label(f"→ {target.label}")
+
+    def _new_notice(self, state: VoiceState) -> bool:
+        notice = state.notice
+        if notice is None or notice.at <= self._notice_at:
+            return False
+        self._notice_at = notice.at
+        return time.time() * 1000 - notice.at < NOTICE_FRESH_MS
 
     def _show(self, kind: str, glyph: str | None, status: str, for_ms: int = 0) -> None:
         """The badge as kind; for_ms: hide after that long, unless the state
@@ -324,7 +367,15 @@ class Overlay(Gtk.Application):
             self._win.present()
 
     def _badge_as(self, kind: str, glyph: str | None, status: str) -> None:
-        for name in ("recording", "muted", "transcribing", "error", "done"):
+        for name in (
+            "recording",
+            "muted",
+            "transcribing",
+            "error",
+            "done",
+            "copied",
+            "notice",
+        ):
             if name == kind:
                 self._pill.add_css_class(name)
             else:
@@ -341,6 +392,9 @@ class Overlay(Gtk.Application):
         self._text.set_width_chars(1)  # a cut text widens it: _tail_start
         if state.state == "error":
             self._text.set_markup(escape(state.detail or "dictation failed"))
+            return
+        if self._shown == "copied" and state.detail:
+            self._text.set_markup(escape(state.detail))  # why it wasn't sent
             return
         if not t.committed and not t.draft:
             self._text.set_markup(

@@ -5,6 +5,7 @@ live.jsonl stream, and its own saved place.
 """
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 from gtk_widgets.lib.parse import ParseError
@@ -17,6 +18,7 @@ from gtk_widgets.widgets.voice_overlay.live import (
 )
 from gtk_widgets.widgets.voice_overlay.parse import (
     Final,
+    Notice,
     Partial,
     Position,
     Target,
@@ -24,10 +26,10 @@ from gtk_widgets.widgets.voice_overlay.parse import (
 )
 
 # a value in state.json, as voice-status writes it
-type Field = str | int | bool | dict[str, str] | None
+type Field = str | int | bool | Mapping[str, str | int | bool] | None
 
 
-def _write_state(voice_dir: Path, data: dict[str, Field]) -> None:
+def _write_state(voice_dir: Path, data: Mapping[str, Field]) -> None:
     _ = (voice_dir / "state.json").write_text(json.dumps(data))
 
 
@@ -68,6 +70,51 @@ def test_idle_state_without_a_target_reads_none(tmp_path: Path) -> None:
     assert read_state(tmp_path) == VoiceState(
         state="idle", since=0, pid=0, detail="", muted=False, target=None
     )
+
+
+def test_lock_delivery_and_notice_are_read(tmp_path: Path) -> None:
+    _write_state(
+        tmp_path,
+        {
+            "state": "idle",
+            "since": 5,
+            "pid": 0,
+            "detail": "",
+            "muted": False,
+            "target": {
+                "kind": "tmux",
+                "label": "voice-claude",
+                "id": "%1",
+                "locked": True,
+            },
+            "delivered": "sent",
+            "notice": {"text": "Unlocked", "at": 1797290500123},
+        },
+    )
+    assert read_state(tmp_path) == VoiceState(
+        state="idle",
+        since=5,
+        pid=0,
+        detail="",
+        muted=False,
+        target=Target("tmux", "voice-claude", locked=True),
+        delivered="sent",
+        notice=Notice("Unlocked", 1797290500123),
+    )
+
+
+def test_unknown_delivery_or_a_notice_without_time_is_an_error(tmp_path: Path) -> None:
+    base: dict[str, Field] = {
+        "state": "idle",
+        "since": 0,
+        "pid": 0,
+        "detail": "",
+        "muted": False,
+    }
+    _write_state(tmp_path, base | {"delivered": "typed"})
+    assert isinstance(read_state(tmp_path), ParseError)
+    _write_state(tmp_path, base | {"notice": {"text": "Unlocked"}})
+    assert isinstance(read_state(tmp_path), ParseError)
 
 
 def test_unknown_state_missing_file_and_half_written_file_are_errors(
