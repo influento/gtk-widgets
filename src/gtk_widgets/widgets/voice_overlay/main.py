@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import override
 
 import cairo
-from gi.repository import Gdk, Gio, GLib, Gtk, Gtk4LayerShell, Pango
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell, Pango
 
 from gtk_widgets.lib.parse import ParseError
 from gtk_widgets.lib.theme import colors, render_css
 from gtk_widgets.lib.ui.widget_base import BASE_CSS, install_css, load_css
 from gtk_widgets.widgets.voice_overlay.live import (
+    POSITION_FILE,
     STATE_NAME,
     STREAM_NAME,
     VOICE_DIR,
@@ -45,16 +46,20 @@ GLYPH_DONE = "\U000f012c"  # nf-md-check
 
 
 class Overlay(Gtk.Application):
-    def __init__(self) -> None:
+    def __init__(
+        self, voice_dir: Path = VOICE_DIR, position_file: Path = POSITION_FILE
+    ) -> None:
         super().__init__(application_id="dev.dotfiles.voice-overlay")
+        self._voice_dir = voice_dir
+        self._position_file = position_file
         self._state: VoiceState | None = None
         self._transcript = Transcript()
-        self._tail = StreamTail(VOICE_DIR / STREAM_NAME)
+        self._tail = StreamTail(voice_dir / STREAM_NAME)
         self._tick_id = 0
         self._hide_id = 0
         self._shown: str | None = None  # the badge's kind while the window shows
         self._region: tuple[int, int, int, int] | None = None
-        self._position = load_position()
+        self._position = load_position(position_file)
         self._drag_from: Position | None = None
         # the dictation's start: voice moves `since` at every state change
         # (a mute, an unmute), and the timer must not restart then
@@ -71,9 +76,9 @@ class Overlay(Gtk.Application):
         self._draft_colour = f"#{palette['OVERLAY1']}"
         self._build()
         for sig in (signal.SIGTERM, signal.SIGINT):
-            _ = GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self._quit)
-        VOICE_DIR.mkdir(parents=True, exist_ok=True)
-        self._monitor = Gio.File.new_for_path(str(VOICE_DIR)).monitor_directory(
+            _ = GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self._quit)
+        self._voice_dir.mkdir(parents=True, exist_ok=True)
+        self._monitor = Gio.File.new_for_path(str(self._voice_dir)).monitor_directory(
             Gio.FileMonitorFlags.WATCH_MOVES, None
         )
         _ = self._monitor.connect("changed", self._on_dir_changed)
@@ -213,7 +218,7 @@ class Overlay(Gtk.Application):
     def _on_drag_end(self, _gesture: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
         self._drag_from = None
         if self._position is not None:
-            save_position(self._position)
+            save_position(self._position_file, self._position)
 
     # ---- the voice files ----
 
@@ -240,7 +245,7 @@ class Overlay(Gtk.Application):
             self._render()
 
     def _on_state(self) -> None:
-        match read_state(VOICE_DIR):
+        match read_state(self._voice_dir):
             case ParseError():
                 return  # mid-write or gone: the next change brings it
             case new:

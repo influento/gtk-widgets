@@ -89,17 +89,17 @@ class StreamTail:
         return truncated, events
 
 
-def load_position() -> Position | None:
+def load_position(path: Path) -> Position | None:
     """The dragged position, or None for the default (bottom-centre)."""
     try:
-        parsed = parse_position(json.loads(POSITION_FILE.read_text()))
+        parsed = parse_position(json.loads(path.read_text()))
     except OSError, ValueError:
         return None
     return None if isinstance(parsed, ParseError) else parsed
 
 
-def save_position(position: Position) -> None:
+def save_position(path: Path, position: Position) -> None:
     _ = replace_text(
-        POSITION_FILE,
+        path,
         json.dumps({"left": position.left, "bottom": position.bottom}) + "\n",
     )
