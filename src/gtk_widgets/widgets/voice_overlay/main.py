@@ -56,6 +56,9 @@ class Overlay(Gtk.Application):
         self._region: tuple[int, int, int, int] | None = None
         self._position = load_position()
         self._drag_from: Position | None = None
+        # the dictation's start: voice moves `since` at every state change
+        # (a mute, an unmute), and the timer must not restart then
+        self._started = 0
         self._monitor: Gio.FileMonitor | None = None
 
     @override
@@ -247,6 +250,7 @@ class Overlay(Gtk.Application):
             return
         self._state = new
         if new.state == "recording" and (old is None or old.state in ("idle", "error")):
+            self._started = new.since
             # a new dictation: voice truncates live.jsonl for it
             self._transcript = Transcript()
             self._tail.rewind()
@@ -267,7 +271,7 @@ class Overlay(Gtk.Application):
             case "recording" if state.muted:
                 self._show("muted", GLYPH_WARN, "Mic silent — muted?")
             case "recording":
-                self._show("recording", None, self._elapsed(state))
+                self._show("recording", None, self._elapsed())
             case "transcribing":
                 self._show("transcribing", None, "Finalizing…")
             case "error":
@@ -350,9 +354,8 @@ class Overlay(Gtk.Application):
         start = text.encode()[: line.get_start_index()]
         return len(start.decode())
 
-    @staticmethod
-    def _elapsed(state: VoiceState) -> str:
-        seconds = max(0, int(time.time()) - state.since)
+    def _elapsed(self) -> str:
+        seconds = max(0, int(time.time()) - self._started)
         return f"{seconds // 60}:{seconds % 60:02d}"
 
     def _set_ticking(self, *, on: bool) -> None:
@@ -363,8 +366,7 @@ class Overlay(Gtk.Application):
             self._tick_id = 0
 
     def _tick(self) -> bool:
-        if self._state is not None:
-            self._status.set_label(self._elapsed(self._state))
+        self._status.set_label(self._elapsed())
         return GLib.SOURCE_CONTINUE
 
     def _hide(self) -> bool:
