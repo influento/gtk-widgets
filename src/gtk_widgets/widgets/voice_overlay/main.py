@@ -162,13 +162,26 @@ class Overlay(Gtk.Application):
 
     def _place(self) -> None:
         """Default: bottom-centre. Dragged: the pill's saved distance from the
-        output's left and bottom edges; it grows to the right."""
+        output's left and bottom edges, moved in as far as the pill at its
+        size needs to stay on the output (it grows to the right)."""
         pill, pos = self._pill, self._position
         pill.set_valign(Gtk.Align.END)
         pill.set_halign(Gtk.Align.CENTER if pos is None else Gtk.Align.START)
-        # a saved place can be off this output (another output, an older file)
-        pill.set_margin_start(0 if pos is None else max(pos.left, 0))
-        pill.set_margin_bottom(BOTTOM_GAP if pos is None else max(pos.bottom, 0))
+        if pos is not None:
+            pos = self._fit(pos)
+        pill.set_margin_start(0 if pos is None else pos.left)
+        pill.set_margin_bottom(BOTTOM_GAP if pos is None else pos.bottom)
+
+    def _fit(self, pos: Position) -> Position:
+        # the pill's own size: past the output's edge GTK allocates it less
+        _, width, _, _ = self._pill.measure(Gtk.Orientation.HORIZONTAL, -1)
+        _, height, _, _ = self._pill.measure(Gtk.Orientation.VERTICAL, width)
+        room_x = self._win.get_width() - width
+        room_y = self._win.get_height() - height
+        # before the window has its size, and for a saved place off this output
+        left = max(pos.left, 0) if room_x <= 0 else min(max(pos.left, 0), room_x)
+        bottom = max(pos.bottom, 0) if room_y <= 0 else min(max(pos.bottom, 0), room_y)
+        return Position(left, bottom)
 
     def _on_realize(self, win: Gtk.Window) -> None:
         surface = win.get_surface()
@@ -209,12 +222,9 @@ class Overlay(Gtk.Application):
         start = self._drag_from
         if start is None:
             return
-        # the whole pill stays on the output
-        room_x = self._win.get_width() - self._pill.get_width()
-        room_y = self._win.get_height() - self._pill.get_height()
-        left = min(max(start.left + round(dx), 0), max(room_x, 0))
-        bottom = min(max(start.bottom - round(dy), 0), max(room_y, 0))
-        self._position = Position(left, bottom)
+        self._position = self._fit(
+            Position(start.left + round(dx), start.bottom - round(dy))
+        )
         self._place()
 
     def _on_drag_end(self, _gesture: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
@@ -275,8 +285,9 @@ class Overlay(Gtk.Application):
             return
         match state.state:
             case "idle" if self._shown in ("recording", "muted", "transcribing"):
-                # voice goes idle without pasting when it heard no speech
-                if self._transcript.committed or self._transcript.draft:
+                # voice pastes only final text, and goes idle without pasting
+                # when it heard no speech
+                if self._transcript.committed:
                     self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
                 else:
                     self._cancel_hide()
@@ -295,6 +306,7 @@ class Overlay(Gtk.Application):
         if self._shown is None:
             return
         self._set_text(state)
+        self._place()
         target = state.target if self._shown != "error" else None
         self._target.set_visible(target is not None)
         self._target.set_label(f"→ {target.label}" if target else "")
@@ -326,6 +338,7 @@ class Overlay(Gtk.Application):
     def _set_text(self, state: VoiceState) -> None:
         t = self._transcript
         self._fade.set_visible(False)
+        self._text.set_width_chars(1)  # a cut text widens it: _tail_start
         if state.state == "error":
             self._text.set_markup(escape(state.detail or "dictation failed"))
             return

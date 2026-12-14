@@ -102,6 +102,17 @@ class Shown:
     def visible(self) -> bool:
         return self.window.get_visible()
 
+    def bounds(self, css_class: str) -> tuple[float, float, float, float]:
+        """left, top, right, bottom on the output"""
+        ok, r = self.widget(css_class).compute_bounds(self.window)
+        assert ok
+        return (
+            r.get_x(),
+            r.get_y(),
+            r.get_x() + r.get_width(),
+            r.get_y() + r.get_height(),
+        )
+
     def centre(self, css_class: str) -> tuple[float, float]:
         ok, r = self.widget(css_class).compute_bounds(self.window)
         assert ok
@@ -229,6 +240,23 @@ def test_a_new_dictation_starts_with_no_text(voice: Voice, overlay: Shown) -> No
     assert pump(lambda: overlay.visible and overlay.label("text") == "Listening…")
 
 
+def test_a_new_dictation_opens_at_its_own_width_after_a_long_one(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.visible)
+    _ = pump(lambda: False, timeout=0.2)
+    listening = overlay.widget("pill").get_width()
+    voice.event("final", " ".join(f"word{i}" for i in range(120)))
+    assert pump(lambda: overlay.widget("pill").get_width() > listening)
+    voice.state("idle")
+    assert pump(lambda: not overlay.visible)
+    voice.truncate()
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.visible and overlay.label("text") == "Listening…")
+    assert pump(lambda: overlay.widget("pill").get_width() == listening)
+
+
 def test_mute_shows_the_warning_and_the_timer_keeps_counting(
     voice: Voice, overlay: Shown
 ) -> None:
@@ -256,6 +284,21 @@ def test_no_speech_hides_without_pasted(voice: Voice, overlay: Shown) -> None:
     # voice goes idle without pasting when it heard no speech
     voice.record(int(time.time()))
     assert pump(lambda: overlay.visible)
+    voice.state("transcribing", int(time.time()), target=TARGET)
+    assert pump(lambda: overlay.label("status") == "Finalizing…")
+    statuses: list[str] = []
+    voice.state("idle")
+    assert pump(lambda: statuses.append(overlay.label("status")) or not overlay.visible)
+    assert "Pasted" not in statuses
+
+
+def test_a_draft_with_no_final_hides_without_pasted(
+    voice: Voice, overlay: Shown
+) -> None:
+    # voice pastes only final text; an empty final never reaches live.jsonl
+    voice.record(int(time.time()))
+    voice.event("partial", "hmm")
+    assert pump(lambda: overlay.label("text") == "hmm")
     voice.state("transcribing", int(time.time()), target=TARGET)
     assert pump(lambda: overlay.label("status") == "Finalizing…")
     statuses: list[str] = []
@@ -371,6 +414,29 @@ def test_drag_by_the_badge_follows_the_pointer_and_the_place_is_kept(
         assert pump(shown.window.get_mapped)
         _ = pump(lambda: False, timeout=0.2)
         assert shown.centre("badge") == (x - 300, y - 200)
+    finally:
+        for window in again.get_windows():
+            window.destroy()
+
+
+def test_a_drag_past_the_right_edge_keeps_the_pill_on_the_output(
+    tmp_path: Path, voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    assert pump(overlay.window.get_mapped)
+    _ = pump(lambda: False, timeout=0.3)  # the input region follows a paint
+    drag(overlay.centre("badge"), (OUTPUT[0], 0))
+    assert overlay.bounds("pill")[2] <= OUTPUT[0]
+
+    # its saved place, and a longer text in the next dictation, keep it on too
+    again = start(voice.dir, tmp_path / "place.json")
+    try:
+        shown = Shown(again)
+        assert pump(shown.window.get_mapped)
+        voice.event("final", " ".join(f"word{i}" for i in range(60)))
+        assert pump(lambda: shown.label("text").endswith("word59"))
+        _ = pump(lambda: False, timeout=0.2)
+        assert shown.bounds("pill")[2] <= OUTPUT[0]
     finally:
         for window in again.get_windows():
             window.destroy()
