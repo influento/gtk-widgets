@@ -1,0 +1,76 @@
+.pill {
+  margin: 12px; /* SHADOW in main.py */
+  min-width: 320px;
+  padding: 10px 16px;
+  background-color: alpha(@@BASE@@, 0.92);
+  color: @@TEXT@@;
+  border: 1px solid @@SURFACE1@@;
+  border-radius: 12px;
+  box-shadow: 0 6px 18px alpha(@@CRUST@@, 0.6);
+  font-family: "JetBrainsMono Nerd Font", monospace;
+  font-size: 14px;
+}
+
+.pill.muted {
+  border-color: alpha(@@YELLOW@@, 0.5);
+}
+
+.pill.error {
+  border-color: alpha(@@RED@@, 0.55);
+}
+
+.badge {
+  min-height: 20px;
+  padding-right: 12px;
+  border-right: 1px solid @@SURFACE0@@;
+}
+
+.dot {
+  min-width: 10px;
+  min-height: 10px;
+  border-radius: 5px;
+  background-color: @@RED@@;
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
+.spinner {
+  min-width: 10px;
+  min-height: 10px;
+  border: 2px solid alpha(@@BLUE@@, 0.25);
+  border-top-color: @@BLUE@@;
+  border-radius: 7px;
+  animation: spin 0.8s linear infinite;
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.status {
+  color: @@SUBTEXT0@@;
+  font-feature-settings: "tnum";
+}
+
+.target {
+  color: @@OVERLAY1@@;
+}
+
+.transcribing .status { color: @@BLUE@@; }
+.muted .status, .muted .icon { color: @@YELLOW@@; }
+.error .status, .error .icon, .error .text { color: @@RED@@; }
+.done .status, .done .icon { color: @@GREEN@@; }
+
+.text {
+  line-height: 20px;
+}
+
+.fade {
+  min-height: 14px;
+  background-image: linear-gradient(to bottom, alpha(@@BASE@@, 0.92), alpha(@@BASE@@, 0));
+}
