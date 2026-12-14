@@ -1,5 +1,4 @@
 .pill {
-  margin: 12px; /* SHADOW in main.py */
   min-width: 320px;
   padding: 10px 16px;
   background-color: alpha(@@BASE@@, 0.92);

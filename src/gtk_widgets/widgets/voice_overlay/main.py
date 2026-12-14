@@ -31,9 +31,6 @@ from gtk_widgets.widgets.voice_overlay.parse import Position, VoiceState
 STYLE_CSS = Path(__file__).with_name("style.css")
 
 PILL_MAX_WIDTH = 680
-SHADOW = 12  # room around the pill for its shadow, inside the window
-WIN_WIDTH = PILL_MAX_WIDTH + 2 * SHADOW
-WIN_HEIGHT = 120  # three text lines, padding, border and shadow
 BOTTOM_GAP = 24  # pill above the output's bottom edge, by default
 TEXT_LINES = 3
 # the pill's own width beside its badge and text: .pill padding and border
@@ -58,6 +55,7 @@ class Overlay(Gtk.Application):
         self._shown: str | None = None  # the badge's kind while the window shows
         self._region: tuple[int, int, int, int] | None = None
         self._position = load_position()
+        self._drag_from: Position | None = None
         self._monitor: Gio.FileMonitor | None = None
 
     @override
@@ -90,14 +88,24 @@ class Overlay(Gtk.Application):
     # ---- window ----
 
     def _build(self) -> None:
+        # The window covers the output and stays put; the pill moves inside it.
+        # Moving the window itself under a drag skews the pointer offsets, which
+        # GTK gives in the window's coordinates.
         win = Gtk.ApplicationWindow(application=self, title="voice-overlay")
-        win.set_default_size(WIN_WIDTH, WIN_HEIGHT)
         Gtk4LayerShell.init_for_window(win)
         Gtk4LayerShell.set_namespace(win, "voice-overlay")
         Gtk4LayerShell.set_layer(win, Gtk4LayerShell.Layer.OVERLAY)
         Gtk4LayerShell.set_keyboard_mode(win, Gtk4LayerShell.KeyboardMode.NONE)
+        for edge in (
+            Gtk4LayerShell.Edge.TOP,
+            Gtk4LayerShell.Edge.BOTTOM,
+            Gtk4LayerShell.Edge.LEFT,
+            Gtk4LayerShell.Edge.RIGHT,
+        ):
+            Gtk4LayerShell.set_anchor(win, edge, anchor_to_edge=True)
+        # covering the output must not push tiled windows aside
+        Gtk4LayerShell.set_exclusive_zone(win, -1)
         self._win = win
-        self._place()
 
         self._dot = Gtk.Box(valign=Gtk.Align.CENTER)
         self._dot.add_css_class("dot")
@@ -116,11 +124,14 @@ class Overlay(Gtk.Application):
         for w in (self._dot, self._spinner, self._icon, self._status, self._target):
             badge.append(w)
         badge.set_cursor_from_name("grab")
+        # On the window, not the moving badge: offsets in the badge's own
+        # coordinates shift as it moves. Only the badge takes clicks (the
+        # input region), so a drag starts only there.
         drag = Gtk.GestureDrag()
         _ = drag.connect("drag-begin", self._on_drag_begin)
         _ = drag.connect("drag-update", self._on_drag_update)
         _ = drag.connect("drag-end", self._on_drag_end)
-        badge.add_controller(drag)
+        self._win.add_controller(drag)
         self._badge = badge
 
         self._text = Gtk.Label(wrap=True, xalign=0, width_chars=1)
@@ -130,37 +141,30 @@ class Overlay(Gtk.Application):
         text_area = Gtk.Overlay(child=self._text, hexpand=True)
         text_area.add_overlay(self._fade)
 
-        pill = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER, valign=Gtk.Align.END)
+        pill = Gtk.Box(spacing=12)
         pill.add_css_class("pill")
         pill.append(badge)
         pill.append(text_area)
         self._pill = pill
-        frame = Gtk.Box(halign=Gtk.Align.CENTER, valign=Gtk.Align.END)
-        frame.set_size_request(WIN_WIDTH, WIN_HEIGHT)
-        frame.append(pill)
-        win.set_child(frame)
+        self._place()
+        win.set_child(pill)
         _ = win.connect("realize", self._on_realize)
 
     def _place(self) -> None:
-        """Default: bottom-centre. Dragged: anchored left and bottom at the
-        saved margins."""
-        win = self._win
-        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.BOTTOM, anchor_to_edge=True)
-        left = self._position is not None
-        Gtk4LayerShell.set_anchor(win, Gtk4LayerShell.Edge.LEFT, anchor_to_edge=left)
-        if self._position is None:
-            Gtk4LayerShell.set_margin(
-                win, Gtk4LayerShell.Edge.BOTTOM, BOTTOM_GAP - SHADOW
-            )
-        else:
-            Gtk4LayerShell.set_margin(
-                win, Gtk4LayerShell.Edge.LEFT, self._position.left
-            )
-            Gtk4LayerShell.set_margin(
-                win, Gtk4LayerShell.Edge.BOTTOM, self._position.bottom
-            )
+        """Default: bottom-centre. Dragged: the pill's saved distance from the
+        output's left and bottom edges; it grows to the right."""
+        pill, pos = self._pill, self._position
+        pill.set_valign(Gtk.Align.END)
+        pill.set_halign(Gtk.Align.CENTER if pos is None else Gtk.Align.START)
+        # a saved place can be off this output (another output, an older file)
+        pill.set_margin_start(0 if pos is None else max(pos.left, 0))
+        pill.set_margin_bottom(BOTTOM_GAP if pos is None else max(pos.bottom, 0))
 
     def _on_realize(self, win: Gtk.Window) -> None:
+        surface = win.get_surface()
+        if surface is not None:
+            # it covers the output: no clicks at all until the badge is placed
+            surface.set_input_region(cairo.Region())
         clock = win.get_frame_clock()
         if clock is not None:
             # clicks reach only the badge, wherever the pill's size puts it
@@ -184,42 +188,27 @@ class Overlay(Gtk.Application):
 
     # ---- dragging ----
 
-    def _output_size(self) -> tuple[int, int] | None:
-        surface = self._win.get_surface()
-        display = Gdk.Display.get_default()
-        if surface is None or display is None:
-            return None
-        monitor = display.get_monitor_at_surface(surface)
-        if monitor is None:
-            return None
-        geometry = monitor.get_geometry()
-        return geometry.width, geometry.height
-
     def _on_drag_begin(self, _gesture: Gtk.GestureDrag, _x: float, _y: float) -> None:
-        if self._position is not None:
-            return
-        size = self._output_size()
-        if size is None:
-            return
-        self._position = Position((size[0] - WIN_WIDTH) // 2, BOTTOM_GAP - SHADOW)
-        self._place()
+        ok, rect = self._pill.compute_bounds(self._win)
+        if ok:  # where it is now, centred or placed
+            bottom = self._win.get_height() - rect.get_y() - rect.get_height()
+            self._position = Position(round(rect.get_x()), round(bottom))
+        self._drag_from = self._position
 
     def _on_drag_update(self, _gesture: Gtk.GestureDrag, dx: float, dy: float) -> None:
-        # The offset is from the drag's start in surface coordinates, and the
-        # surface follows the pointer, so each offset is the move still to do.
-        size = self._output_size()
-        if self._position is None or size is None:
+        start = self._drag_from
+        if start is None:
             return
-        left = min(
-            max(self._position.left + round(dx), -SHADOW), size[0] - WIN_WIDTH + SHADOW
-        )
-        bottom = min(
-            max(self._position.bottom - round(dy), -SHADOW), size[1] - WIN_HEIGHT
-        )
+        # the whole pill stays on the output
+        room_x = self._win.get_width() - self._pill.get_width()
+        room_y = self._win.get_height() - self._pill.get_height()
+        left = min(max(start.left + round(dx), 0), max(room_x, 0))
+        bottom = min(max(start.bottom - round(dy), 0), max(room_y, 0))
         self._position = Position(left, bottom)
         self._place()
 
     def _on_drag_end(self, _gesture: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
+        self._drag_from = None
         if self._position is not None:
             save_position(self._position)
 
