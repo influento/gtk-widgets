@@ -81,7 +81,7 @@ fi
 
 # The first uv run syncs the worktree's own .venv from its lock; one that
 # fails stops the gate, since no tool after it would run.
-quiet uv sync --locked --exact --quiet || { echo "uv sync --locked failed: uv.lock and pyproject.toml disagree. Run uv lock."; exit 1; }
+quiet jobgate_run uv sync --locked --exact --quiet || { echo "uv sync --locked failed: uv.lock and pyproject.toml disagree. Run uv lock."; exit 1; }
 
 mapfile -t PYRIGHT_PATHS < <(python3 py-gate/conf.py pyright-paths)
 # basedpyright skips every error in its baseline file, which
@@ -99,7 +99,7 @@ if [ "$MODE" = "--legacy" ]; then
       "${UV[@]}" ruff format --config ruff.toml --check --output-format concise --quiet --force-exclude "${RUFF_X[@]}" .
       "${UV[@]}" python py-gate/check.py
     } 2>&1 | python3 py-gate/scripts/legacy.py paths
-    "${UV[@]}" "${PYRIGHT[@]}" --outputjson "${PYRIGHT_PATHS[@]}" | python3 py-gate/scripts/legacy.py paths
+    jobgate_run "${UV[@]}" "${PYRIGHT[@]}" --outputjson "${PYRIGHT_PATHS[@]}" | python3 py-gate/scripts/legacy.py paths
   } | "${UV[@]}" python py-gate/scripts/legacy.py order
   exit 0
 fi
@@ -119,7 +119,7 @@ deps() {
   # Added by stack before any code imports them: not reported as unused.
   [ ! -s py-gate/deptry.txt ] || args+=(--per-rule-ignores "DEP002=$(paste -sd'|' py-gate/deptry.txt)")
   while IFS= read -r r; do [ -z "$r" ] || args+=(--extend-exclude "$r"); done < <(python3 py-gate/conf.py exclude-regex)
-  "${UV[@]}" deptry "${args[@]}"
+  jobgate_run "${UV[@]}" deptry "${args[@]}"
 }
 cycles() {
   [ ${#PKGS[@]} -gt 0 ] || return 0
@@ -130,7 +130,7 @@ cycles() {
     echo "type = acyclic_siblings"; echo "ancestors ="; printf '    %s\n' "${PKGS[@]}"
     # The project's own contracts, its architecture record: kept by a re-install.
     [ ! -f py-gate/importlinter.ini ] || { echo; cat py-gate/importlinter.ini; }; } > "$ini"
-  "${UV[@]}" lint-imports --config "$ini" --no-cache; rc=$?
+  jobgate_run "${UV[@]}" lint-imports --config "$ini" --no-cache; rc=$?
   rm -f "$ini"
   return "$rc"
 }
@@ -193,9 +193,9 @@ run fmt
 # basedpyright has no flag to leave a file out, so with a legacy list its JSON report
 # loses the listed files' findings.
 types() {
-  [ ${#LEGACY[@]} -gt 0 ] || { quiet "${UV[@]}" "${PYRIGHT[@]}" "${PYRIGHT_PATHS[@]}"; return; }
+  [ ${#LEGACY[@]} -gt 0 ] || { quiet jobgate_run "${UV[@]}" "${PYRIGHT[@]}" "${PYRIGHT_PATHS[@]}"; return; }
   local out rc=0
-  out=$("${UV[@]}" "${PYRIGHT[@]}" --outputjson "${PYRIGHT_PATHS[@]}") || rc=$?
+  out=$(jobgate_run "${UV[@]}" "${PYRIGHT[@]}" --outputjson "${PYRIGHT_PATHS[@]}") || rc=$?
   [ "$rc" -le 1 ] || { printf '%s\n' "$out"; return "$rc"; }
   printf '%s\n' "$out" | python3 py-gate/scripts/legacy.py pyright
 }
