@@ -254,6 +254,9 @@ class Overlay(Gtk.Application):
         if old is not None and new == old:
             return
         self._state = new
+        if new.state == "idle":
+            # voice writes its last final before it goes idle: read it first
+            self._on_stream()
         if new.state == "recording" and (old is None or old.state in ("idle", "error")):
             self._started = new.since
             # a new dictation: voice truncates live.jsonl for it
@@ -270,7 +273,12 @@ class Overlay(Gtk.Application):
             return
         match state.state:
             case "idle" if self._shown in ("recording", "muted", "transcribing"):
-                self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
+                # voice goes idle without pasting when it heard no speech
+                if self._transcript.committed or self._transcript.draft:
+                    self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
+                else:
+                    self._cancel_hide()
+                    _ = self._hide()
             case "idle":
                 pass  # hidden, or an error or "Pasted" runs out its time
             case "recording" if state.muted:

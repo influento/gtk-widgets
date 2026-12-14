@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from gi.repository import GLib, Gtk4LayerShell
 
+from gtk_widgets.lib.parse import is_array, is_object
 from gtk_widgets.lib.ui.widget_base import Gtk
 from gtk_widgets.lib.wayland import Connection
 from gtk_widgets.widgets.voice_overlay.main import Overlay
@@ -33,6 +34,8 @@ CREATE_POINTER = 0
 MOTION_ABSOLUTE, BUTTON, FRAME, DESTROY = 1, 2, 4, 8
 PRESSED, RELEASED = 1, 0
 TARGET = {"kind": "window", "label": "Ghostty", "id": "4"}
+# a value in state.json, as voice-status writes it
+type Field = str | int | bool | dict[str, str] | None
 
 
 class Voice:
@@ -43,15 +46,21 @@ class Voice:
         voice_dir.mkdir(parents=True, exist_ok=True)
         _ = (voice_dir / "live.jsonl").write_text("")
 
-    def state(self, state: str, since: int = 0, **fields: object) -> None:
-        data = {"state": state, "since": since, "pid": 0, "detail": "", "muted": False}
-        data["target"] = None
+    def state(self, state: str, since: int = 0, **fields: Field) -> None:
+        data: dict[str, Field] = {
+            "state": state,
+            "since": since,
+            "pid": 0,
+            "detail": "",
+            "muted": False,
+            "target": None,
+        }
         data.update(fields)
         tmp = self.dir / ".state.tmp"
         _ = tmp.write_text(json.dumps(data))
         _ = tmp.replace(self.dir / "state.json")  # as voice-status: mv -f
 
-    def record(self, since: int, **fields: object) -> None:
+    def record(self, since: int, **fields: Field) -> None:
         self.state("recording", since, target=TARGET, **fields)
 
     def event(self, kind: str, text: str) -> None:
@@ -231,11 +240,24 @@ def test_mute_shows_the_warning_and_the_timer_keeps_counting(
 def test_finalizing_then_pasted_then_hidden(voice: Voice, overlay: Shown) -> None:
     voice.record(int(time.time()))
     assert pump(lambda: overlay.visible)
+    voice.event("final", "hello there")
     voice.state("transcribing", int(time.time()), target=TARGET)
     assert pump(lambda: overlay.label("status") == "Finalizing…")
     voice.state("idle")
     assert pump(lambda: overlay.label("status") == "Pasted")
     assert pump(lambda: not overlay.visible, timeout=1.0)
+
+
+def test_no_speech_hides_without_pasted(voice: Voice, overlay: Shown) -> None:
+    # voice goes idle without pasting when it heard no speech
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.visible)
+    voice.state("transcribing", int(time.time()), target=TARGET)
+    assert pump(lambda: overlay.label("status") == "Finalizing…")
+    statuses: list[str] = []
+    voice.state("idle")
+    assert pump(lambda: statuses.append(overlay.label("status")) or not overlay.visible)
+    assert "Pasted" not in statuses
 
 
 def test_error_shows_its_detail_for_three_seconds(voice: Voice, overlay: Shown) -> None:
@@ -277,14 +299,14 @@ def _focused_title() -> str | None:
     stack: list[object] = [json.loads(_swaymsg("-t", "get_tree"))]
     while stack:
         node = stack.pop()
-        if not isinstance(node, dict):
+        if not is_object(node):
             continue
         if node.get("focused") is True:
             name = node.get("name")
             return name if isinstance(name, str) else None
         for key in ("nodes", "floating_nodes"):
             children = node.get(key)
-            if isinstance(children, list):
+            if is_array(children):
                 stack.extend(children)
     return None
 

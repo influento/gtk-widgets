@@ -23,8 +23,11 @@ from gtk_widgets.widgets.voice_overlay.parse import (
     VoiceState,
 )
 
+# a value in state.json, as voice-status writes it
+type Field = str | int | bool | dict[str, str] | None
 
-def _write_state(voice_dir: Path, data: object) -> None:
+
+def _write_state(voice_dir: Path, data: dict[str, Field]) -> None:
     _ = (voice_dir / "state.json").write_text(json.dumps(data))
 
 
