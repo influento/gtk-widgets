@@ -46,6 +46,7 @@ def test_state_with_a_target_reads_kind_and_label(tmp_path: Path) -> None:
     assert read_state(tmp_path) == VoiceState(
         state="recording",
         since=1797273915,
+        pid=12345,
         detail="Recording…",
         muted=False,
         target=Target("tmux", "voice-claude"),
@@ -65,7 +66,7 @@ def test_idle_state_without_a_target_reads_none(tmp_path: Path) -> None:
         },
     )
     assert read_state(tmp_path) == VoiceState(
-        state="idle", since=0, detail="", muted=False, target=None
+        state="idle", since=0, pid=0, detail="", muted=False, target=None
     )
 
 

@@ -28,6 +28,7 @@ class VoiceState:
 
     state: Phase
     since: int  # epoch seconds the state began
+    pid: int  # the dictation's process; 0: none
     detail: str
     muted: bool
     target: Target | None
@@ -75,6 +76,7 @@ def parse_state(data: object) -> VoiceState | ParseError:
     match (
         as_str(data.get("state"), ".state"),
         as_int(data.get("since", 0), ".since"),
+        as_int(data.get("pid", 0), ".pid"),
         as_str(data.get("detail", ""), ".detail"),
         as_bool(data.get("muted", False), ".muted"),
         _parse_target(data.get("target")),
@@ -82,11 +84,12 @@ def parse_state(data: object) -> VoiceState | ParseError:
         case (
             ("idle" | "recording" | "transcribing" | "error") as state,
             int() as since,
+            int() as pid,
             str() as detail,
             bool() as muted,
             (Target() | None) as target,
         ):
-            return VoiceState(state, since, detail, muted, target)
+            return VoiceState(state, since, pid, detail, muted, target)
         case fields:
             return next(
                 (f for f in fields if isinstance(f, ParseError)),

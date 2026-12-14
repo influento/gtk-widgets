@@ -167,6 +167,10 @@ def _pointer_drag(x0: float, y0: float, dx: float, dy: float) -> None:
             ey = round(min(max(y, 0), OUTPUT[1] - 1) / OUTPUT[1] * EXTENT)
             send(MOTION_ABSOLUTE, struct.pack("=IIIII", now(), ex, ey, EXTENT, EXTENT))
 
+        # a press right after a new virtual pointer's first motion reached
+        # no surface in 2 of 12 runs; one move and a pause before it, 0 of 20
+        move(x0 + 1, y0)
+        time.sleep(0.1)
         move(x0, y0)
         send(BUTTON, struct.pack("=III", now(), BTN_LEFT, PRESSED))
         for i in range(1, DRAG_STEPS + 1):
@@ -258,6 +262,18 @@ def test_no_speech_hides_without_pasted(voice: Voice, overlay: Shown) -> None:
     voice.state("idle")
     assert pump(lambda: statuses.append(overlay.label("status")) or not overlay.visible)
     assert "Pasted" not in statuses
+
+
+def test_hides_when_the_dictation_process_dies(voice: Voice, overlay: Shown) -> None:
+    dictation = subprocess.Popen(["sleep", "60"])
+    voice.record(int(time.time()), pid=dictation.pid)
+    assert pump(lambda: overlay.visible)
+    dictation.kill()
+    _ = dictation.wait()
+    assert pump(lambda: not overlay.visible, timeout=2.5)
+    voice.record(int(time.time()) + 1)  # the next Alt+V shows it again
+    assert pump(lambda: overlay.visible)
+    assert overlay.label("status") == "0:00"
 
 
 def test_error_shows_its_detail_for_three_seconds(voice: Voice, overlay: Shown) -> None:

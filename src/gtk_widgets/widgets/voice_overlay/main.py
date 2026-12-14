@@ -4,8 +4,10 @@ never taking the keyboard; clicks pass through all but its badge, which
 drags it."""
 
 import math
+import os
 import signal
 import time
+from dataclasses import replace
 from html import escape
 from pathlib import Path
 from typing import override
@@ -289,7 +291,7 @@ class Overlay(Gtk.Application):
                 self._show("transcribing", None, "Finalizing…")
             case "error":
                 self._show("error", GLYPH_ERROR, "Error", ERROR_MS)
-        self._set_ticking(on=self._shown == "recording")
+        self._set_ticking(on=self._shown in ("recording", "muted", "transcribing"))
         if self._shown is None:
             return
         self._set_text(state)
@@ -379,7 +381,16 @@ class Overlay(Gtk.Application):
             self._tick_id = 0
 
     def _tick(self) -> bool:
-        self._status.set_label(self._elapsed())
+        state = self._state
+        if state is not None and state.pid and not _alive(state.pid):
+            # the dictation died without going idle: voice-status reads it as idle too
+            self._state = replace(state, state="idle", muted=False)
+            self._tick_id = 0
+            self._cancel_hide()
+            _ = self._hide()
+            return GLib.SOURCE_REMOVE
+        if self._shown == "recording":
+            self._status.set_label(self._elapsed())
         return GLib.SOURCE_CONTINUE
 
     def _hide(self) -> bool:
@@ -393,6 +404,16 @@ class Overlay(Gtk.Application):
         if self._hide_id:
             _ = GLib.source_remove(self._hide_id)
             self._hide_id = 0
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # someone else's process: alive
+    return True
 
 
 def main() -> None:
