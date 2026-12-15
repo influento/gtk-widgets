@@ -96,6 +96,7 @@ class Overlay(Gtk.Application):
         # (a mute, an unmute), and the timer must not restart then
         self._started = 0
         self._notice_at = 0  # the last notice shown
+        self._last_target = ""  # the target's name, for the chip after an unlock
         self._monitor: Gio.FileMonitor | None = None
 
     @override
@@ -435,18 +436,27 @@ class Overlay(Gtk.Application):
         self._set_ticking(on=self._shown in ("recording", "muted", "transcribing"))
         if self._shown is None:
             return
+        self._as_chip(state)
+        self._set_target(state)  # the badge's width first: the text takes the rest
+        self._set_text(state)
+        self._place()
+
+    def _as_chip(self, state: VoiceState) -> None:
+        """The lock chip (between dictations, and as a lock toggles): the
+        lock and the target only, at its own width."""
         chip = self._shown == "locked" or (
             self._shown == "notice"
             and state.notice is not None
             and state.notice.text in LOCK_NOTICES
         )
+        if chip:
+            self._pill.add_css_class("chip")
+        else:
+            self._pill.remove_css_class("chip")
         self._text_area.set_visible(not chip)
         self._mark.set_visible(not chip)
         self._status.set_visible(not chip)
         self._pill.set_size_request(-1 if chip else PILL_WIDTH, -1)
-        self._set_target(state)  # the badge's width first: the text takes the rest
-        self._set_text(state)
-        self._place()
 
     def _show_end(self, state: VoiceState) -> None:
         """The dictation ended: how voice handed its text over."""
@@ -474,7 +484,13 @@ class Overlay(Gtk.Application):
             self._lock.add_css_class("on")
         else:
             self._lock.remove_css_class("on")
-        self._target.set_label(target.label if target else "")
+        if target is not None:
+            self._last_target = target.label
+        # voice drops the target as it unlocks: the chip names what it was
+        chip = self._pill.has_css_class("chip")
+        self._target.set_label(
+            target.label if target else self._last_target if chip else ""
+        )
 
     def _new_notice(self, state: VoiceState) -> bool:
         notice = state.notice

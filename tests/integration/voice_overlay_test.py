@@ -531,10 +531,16 @@ def test_a_lock_toggle_shows_only_the_lock(voice: Voice, overlay: Shown) -> None
     assert overlay.label("target") == LOCKED["label"]
     assert overlay.label("text") == ""  # the closed lock says it
     assert overlay.label("status") == ""
+    _ = pump(lambda: False, timeout=0.3)
+    locked_chip = overlay.bounds("pill")
     voice.state("idle", notice={"text": "Unlocked", "at": now_ms + 1})
     assert pump(lambda: overlay.label("lock") == UNLOCKED)
     assert overlay.label("text") == ""  # the open lock says it
     assert overlay.label("status") == ""
+    # the same chip, only its lock open: what was just unlocked, same size
+    assert overlay.label("target") == LOCKED["label"]
+    _ = pump(lambda: False, timeout=0.3)
+    assert overlay.bounds("pill") == locked_chip
     assert pump(lambda: not overlay.visible, timeout=2.5)
 
 
