@@ -412,9 +412,7 @@ class Overlay(Gtk.Application):
             case "idle" if self._new_notice(state):
                 self._cancel_hide()
                 self._shown = None  # a second notice gets its own time
-                self._show(
-                    "notice", None, state.notice.text if state.notice else "", NOTICE_MS
-                )
+                self._show("notice", None, "", NOTICE_MS)  # its text goes beside
             case "idle" if self._hide_id:
                 pass  # what it shows runs out its time
             case "idle" if state.target is not None and state.target.locked:

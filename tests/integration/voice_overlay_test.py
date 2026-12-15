@@ -528,9 +528,11 @@ def test_a_notice_shows_briefly_while_idle(voice: Voice, overlay: Shown) -> None
     voice.state("idle", notice={"text": "🔒 voice-claude", "at": now_ms})
     assert pump(lambda: overlay.visible)
     assert overlay.label("text") == "🔒 voice-claude"
+    assert overlay.label("status") == ""  # said once, in the text
     assert overlay.label("target") == ""
     voice.state("idle", notice={"text": "Unlocked", "at": now_ms + 1})
     assert pump(lambda: overlay.label("text") == "Unlocked")
+    assert overlay.label("status") == ""
     assert pump(lambda: not overlay.visible, timeout=2.5)
 
 
