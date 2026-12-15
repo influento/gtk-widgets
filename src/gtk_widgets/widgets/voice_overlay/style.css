@@ -1,5 +1,4 @@
 .pill {
-  min-width: 320px;
   padding: 10px 16px;
   background-color: alpha(@@BASE@@, 0.92);
   color: @@TEXT@@;
@@ -60,12 +59,26 @@
   color: @@OVERLAY1@@;
 }
 
+.lock {
+  color: @@OVERLAY1@@;
+}
+
+.lock.on {
+  color: @@LAVENDER@@;
+}
+
+/* one width for the dot, the spinner and an icon */
+.mark {
+  min-width: 16px;
+}
+
 .transcribing .status { color: @@BLUE@@; }
 .muted .status, .muted .icon { color: @@YELLOW@@; }
 .error .status, .error .icon, .error .text { color: @@RED@@; }
 .done .status, .done .icon { color: @@GREEN@@; }
 .copied .status, .copied .icon { color: @@PEACH@@; }
-.notice .status { color: @@TEXT@@; }
+.locked .badge { padding-right: 0; border-right: none; }
+.locked .target { color: @@TEXT@@; }
 
 .text {
   line-height: 20px;

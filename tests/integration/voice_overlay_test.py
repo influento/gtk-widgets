@@ -8,6 +8,7 @@ the pointer for its drag.
 import json
 import os
 import re
+import select
 import struct
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 
 import pytest
-from gi.repository import GLib, Gtk4LayerShell
+from gi.repository import Gdk, GLib, Gtk4LayerShell
 
 from gtk_widgets.lib.parse import is_array, is_object
 from gtk_widgets.lib.ui.widget_base import Gtk
@@ -29,6 +30,7 @@ OUTPUT = (1280, 720)  # conftest's headless output, scale 1
 EXTENT = 100_000
 BTN_LEFT = 0x110
 DRAG_STEPS = 20
+NUDGE_S = 0.05  # between the fake pointer's nudges until a window saw it
 # zwlr_virtual_pointer_manager_v1 / zwlr_virtual_pointer_v1 requests
 CREATE_POINTER = 0
 MOTION_ABSOLUTE, BUTTON, FRAME, DESTROY = 1, 2, 4, 8
@@ -45,6 +47,7 @@ LOCKED: Mapping[str, str | int | bool] = {
     "locked": True,
 }
 LOCK = "\U000f033e"  # main.GLYPH_LOCK
+UNLOCKED = "\U000f033f"  # main.GLYPH_UNLOCKED
 # a value in state.json, as voice-status writes it
 type Field = str | int | bool | Mapping[str, str | int | bool] | None
 
@@ -141,13 +144,35 @@ def pump(until: Callable[[], bool], timeout: float = WAIT_S) -> bool:
     return until()
 
 
-def start(voice_dir: Path, position_file: Path) -> Overlay:
-    app = Overlay(voice_dir, position_file)
+def fake_lock(log: Path) -> list[str]:
+    """A voice-lock that only notes each action it is run with."""
+    return ["sh", "-c", f'printf "%s\\n" "$0" >> {log}']
+
+
+def start(
+    voice_dir: Path, position_file: Path, lock_log: Path | None = None
+) -> Overlay:
+    log = lock_log or position_file.with_name("locks.log")
+    app = Overlay(voice_dir, position_file, fake_lock(log))
     # an id of its own: a registered application stays on the bus until the
     # process ends, so the tests' overlays, and the desktop's own, never meet
     app.set_application_id(f"dev.dotfiles.voice_overlay_test.t{uuid.uuid4().hex}")
     assert app.register(None)
     return app
+
+
+def close(app: Overlay) -> None:
+    """Its windows gone from the compositor before the next test: a surface
+    left there takes the next test's clicks at the same place. Its watch and
+    timers go first: one firing later (a 1.5 s hide after Sent, which shows
+    the lock chip again) would put the destroyed window back on top of the
+    next test's overlay. The desktop's overlay never destroys its window."""
+    app.stop()
+    for window in app.get_windows():
+        window.destroy()
+    display = Gdk.Display.get_default()
+    assert display is not None
+    display.sync()
 
 
 @pytest.fixture
@@ -156,12 +181,32 @@ def voice(tmp_path: Path) -> Voice:
 
 
 @pytest.fixture
-def overlay(tmp_path: Path, voice: Voice) -> Iterator[Shown]:
+def below() -> Iterator[Below]:
+    app = Below()
+    try:
+        assert pump(app.ready)
+        assert pump(lambda: _focused_title() == "below")
+        yield app
+    finally:
+        app.close()
+
+
+@pytest.fixture
+def locks(tmp_path: Path) -> Path:
+    """The actions the overlay ran voice-lock with, one a line."""
+    return tmp_path / "locks.log"
+
+
+def ran(log: Path) -> list[str]:
+    return log.read_text().splitlines() if log.exists() else []
+
+
+@pytest.fixture
+def overlay(tmp_path: Path, voice: Voice, locks: Path) -> Iterator[Shown]:
     voice.state("idle")
-    app = start(voice.dir, tmp_path / "place.json")
+    app = start(voice.dir, tmp_path / "place.json", locks)
     yield Shown(app)
-    for window in app.get_windows():
-        window.destroy()
+    close(app)
 
 
 def _pointer_drag(x0: float, y0: float, dx: float, dy: float) -> None:
@@ -189,11 +234,16 @@ def _pointer_drag(x0: float, y0: float, dx: float, dy: float) -> None:
             ey = round(min(max(y, 0), OUTPUT[1] - 1) / OUTPUT[1] * EXTENT)
             send(MOTION_ABSOLUTE, struct.pack("=IIIII", now(), ex, ey, EXTENT, EXTENT))
 
-        # a press right after a new virtual pointer's first motion reached
-        # no surface in 2 of 12 runs; one move and a pause before it, 0 of 20
-        move(x0 + 1, y0)
-        time.sleep(0.1)
-        move(x0, y0)
+        # Sway drops a new virtual pointer's first motion now and then, before
+        # it has attached the device: nudge it until the window under it tells
+        # the test it saw the pointer, and the test says go.
+        while True:
+            move(x0 + 1, y0)
+            move(x0, y0)
+            ready, _, _ = select.select([sys.stdin], [], [], NUDGE_S)
+            if ready:
+                _ = sys.stdin.readline()
+                break
         send(BUTTON, struct.pack("=III", now(), BTN_LEFT, PRESSED))
         for i in range(1, DRAG_STEPS + 1):
             move(x0 + dx * i / DRAG_STEPS, y0 + dy * i / DRAG_STEPS)
@@ -204,14 +254,117 @@ def _pointer_drag(x0: float, y0: float, dx: float, dy: float) -> None:
         conn.close()
 
 
-def drag(start_at: tuple[float, float], by: tuple[float, float]) -> None:
+class Hover:
+    """The pointer's motion over one of this process's windows."""
+
+    def __init__(self, window: Gtk.Window) -> None:
+        self._window = window
+        self._moved: list[bool] = []
+        self._motion = Gtk.EventControllerMotion()
+        _ = self._motion.connect("motion", lambda *_: self._moved.append(True))
+        window.add_controller(self._motion)
+
+    def seen(self) -> bool:
+        return bool(self._moved)
+
+    def close(self) -> None:
+        self._window.remove_controller(self._motion)
+
+
+class Below:
+    """An app window under the overlay, in a process of its own as the
+    user's apps are: one this process opens beside the overlay never
+    reaches the compositor. It tells the pointer's motion and presses."""
+
+    def __init__(self) -> None:
+        self._proc = subprocess.Popen(
+            [sys.executable, __file__, "--below"], stdout=subprocess.PIPE
+        )
+        assert self._proc.stdout is not None
+        self._out = self._proc.stdout.fileno()
+        os.set_blocking(self._out, False)
+        self._lines: list[str] = []
+
+    def _read(self) -> list[str]:
+        try:
+            chunk = os.read(self._out, 65536)
+        except BlockingIOError:
+            chunk = b""
+        self._lines += chunk.decode().split()
+        return self._lines
+
+    def ready(self) -> bool:
+        return "ready" in self._read()
+
+    def mark(self) -> None:
+        """Motion and presses before this don't count."""
+        self._lines = [line for line in self._read() if line == "ready"]
+
+    def seen(self) -> bool:
+        return "motion" in self._read()
+
+    def presses(self) -> int:
+        return self._read().count("pressed")
+
+    def close(self) -> None:
+        self._proc.terminate()
+        _ = self._proc.wait()
+        if self._proc.stdout is not None:
+            self._proc.stdout.close()
+
+
+def _below_window() -> None:
+    """Below's process: a tiled window that prints what reaches it."""
+
+    def say(word: str) -> None:
+        print(word, flush=True)
+
+    window = Gtk.Window(title="below")
+    motion = Gtk.EventControllerMotion()
+    _ = motion.connect("motion", lambda *_: say("motion"))
+    window.add_controller(motion)
+    click = Gtk.GestureClick()
+    _ = click.connect("pressed", lambda *_: say("pressed"))
+    window.add_controller(click)
+    _ = window.connect("map", lambda *_: say("ready"))
+    window.present()
+    GLib.MainLoop().run()  # until the test terminates it
+
+
+def drag(
+    over: Gtk.Window | Below, start_at: tuple[float, float], by: tuple[float, float]
+) -> None:
     """A drag from another process, as a user's comes: the overlay takes
     part in it (the pointer's enter, press, motion) only with its main loop
-    running, which it is here meanwhile."""
+    running, which it is here meanwhile. The press waits until the window
+    under start_at has seen the pointer there."""
+    hover: Hover | None = None
+    seen: Callable[[], bool]
+    if isinstance(over, Below):
+        over.mark()
+        seen = over.seen
+    else:
+        hover = Hover(over)
+        seen = hover.seen
     args = [str(v) for v in (*start_at, *by)]
-    child = subprocess.Popen([sys.executable, __file__, *args])
-    assert pump(lambda: child.poll() is not None, timeout=5)
-    assert child.returncode == 0
+    child = subprocess.Popen(
+        [sys.executable, __file__, *args], stdin=subprocess.PIPE, text=True
+    )
+    try:
+        assert pump(seen, timeout=5)
+        assert child.stdin is not None
+        _ = child.stdin.write("go\n")
+        child.stdin.flush()
+        assert pump(lambda: child.poll() is not None, timeout=5)
+        assert child.returncode == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            _ = child.wait()
+        if child.stdin is not None:
+            child.stdin.close()
+        if hover is not None:
+            hover.close()
     _ = pump(lambda: False, timeout=0.3)
 
 
@@ -222,7 +375,8 @@ def test_hidden_while_idle_and_shown_with_timer_and_target_while_recording(
     voice.record(int(time.time()) - 5)
     assert pump(lambda: overlay.visible)
     assert re.fullmatch(r"0:0[5-7]", overlay.label("status"))
-    assert overlay.label("target") == "→ Ghostty"
+    assert overlay.label("lock") == UNLOCKED
+    assert overlay.label("target") == "Ghostty"
     assert overlay.label("text") == "Listening…"
 
 
@@ -251,21 +405,40 @@ def test_a_new_dictation_starts_with_no_text(voice: Voice, overlay: Shown) -> No
     assert pump(lambda: overlay.visible and overlay.label("text") == "Listening…")
 
 
-def test_a_new_dictation_opens_at_its_own_width_after_a_long_one(
-    voice: Voice, overlay: Shown
-) -> None:
+def test_the_pill_and_its_lock_never_move(voice: Voice, overlay: Shown) -> None:
+    """Whatever it shows, the pill keeps its left edge and width, and the lock
+    its place, so a click finds it and the eye doesn't jump."""
+
+    def place() -> tuple[float, float, float, float]:
+        """the pill's left edge and width; the lock's centre, from the bottom"""
+        left, _, right, bottom = overlay.bounds("pill")
+        lock_x, lock_y = overlay.centre("lock")
+        return left, right - left, lock_x, bottom - lock_y
+
     voice.record(int(time.time()))
     assert pump(lambda: overlay.visible)
     _ = pump(lambda: False, timeout=0.2)
-    listening = overlay.widget("pill").get_width()
-    voice.event("final", " ".join(f"word{i}" for i in range(120)))
-    assert pump(lambda: overlay.widget("pill").get_width() > listening)
-    voice.state("idle")
-    assert pump(lambda: not overlay.visible)
-    voice.truncate()
-    voice.record(int(time.time()))
-    assert pump(lambda: overlay.visible and overlay.label("text") == "Listening…")
-    assert pump(lambda: overlay.widget("pill").get_width() == listening)
+    first = place()
+    steps = [
+        lambda: voice.event("partial", "a short draft"),
+        lambda: voice.event("final", " ".join(f"word{i}" for i in range(80))),
+        lambda: voice.record(int(time.time()), muted=True),
+        lambda: voice.state(
+            "recording",
+            int(time.time()),
+            target={"kind": "window", "label": "a-much-longer-window-name", "id": "9"},
+        ),
+        lambda: voice.state("transcribing", int(time.time()), target=TARGET),
+    ]
+    for step in steps:
+        step()
+        _ = pump(lambda: False, timeout=0.3)
+        assert place() == first
+    voice.state("idle", target=LOCKED)  # the lock chip between dictations
+    assert pump(lambda: overlay.label("target") == "voice-claude")
+    _ = pump(lambda: False, timeout=0.6)
+    chip = place()
+    assert (chip[0], chip[2], chip[3]) == (first[0], first[2], first[3])
 
 
 def test_mute_shows_the_warning_and_the_timer_keeps_counting(
@@ -275,7 +448,8 @@ def test_mute_shows_the_warning_and_the_timer_keeps_counting(
     voice.record(started)
     assert pump(lambda: overlay.label("status").startswith("0:1"))
     voice.record(int(time.time()), muted=True)  # voice moves since on a mute
-    assert pump(lambda: overlay.label("status") == "Mic silent — muted?")
+    assert pump(lambda: "Mic silent — muted?" in overlay.label("text"))
+    assert re.fullmatch(r"0:1\d", overlay.label("status"))
     voice.record(int(time.time()))
     assert pump(lambda: re.fullmatch(r"0:1\d", overlay.label("status")) is not None)
 
@@ -321,7 +495,8 @@ def test_a_draft_with_no_final_hides_without_pasted(
 def test_a_locked_target_shows_the_lock(voice: Voice, overlay: Shown) -> None:
     voice.state("recording", int(time.time()), target=LOCKED)
     assert pump(lambda: overlay.visible)
-    assert overlay.label("target") == f"{LOCK} → voice-claude"
+    assert overlay.label("lock") == LOCK
+    assert overlay.label("target") == "voice-claude"
 
 
 def test_sent_shows_where_it_went(voice: Voice, overlay: Shown) -> None:
@@ -330,12 +505,12 @@ def test_sent_shows_where_it_went(voice: Voice, overlay: Shown) -> None:
     assert pump(lambda: overlay.visible)
     voice.state("transcribing", int(time.time()), target=LOCKED)
     assert pump(lambda: overlay.label("status") == "Finalizing…")
-    shown = time.monotonic()
     voice.state("idle", delivered="sent", target=LOCKED)
     assert pump(lambda: overlay.label("status") == "Sent")
-    assert overlay.label("target") == f"{LOCK} → voice-claude"
-    assert pump(lambda: not overlay.visible, timeout=2.5)
-    assert time.monotonic() - shown > 1.0  # long enough to read
+    assert overlay.label("lock") == LOCK
+    assert overlay.label("target") == "voice-claude"
+    # long enough to read; then the lock chip (its own test)
+    assert not pump(lambda: overlay.label("status") != "Sent", timeout=1.0)
 
 
 def test_copied_shows_why(voice: Voice, overlay: Shown) -> None:
@@ -352,13 +527,10 @@ def test_a_notice_shows_briefly_while_idle(voice: Voice, overlay: Shown) -> None
     now_ms = int(time.time() * 1000)
     voice.state("idle", notice={"text": "🔒 voice-claude", "at": now_ms})
     assert pump(lambda: overlay.visible)
-    assert overlay.label("status") == "🔒 voice-claude"
-    text_area = overlay.widget("text").get_parent()
-    assert text_area is not None
-    assert not text_area.get_visible()
+    assert overlay.label("text") == "🔒 voice-claude"
     assert overlay.label("target") == ""
     voice.state("idle", notice={"text": "Unlocked", "at": now_ms + 1})
-    assert pump(lambda: overlay.label("status") == "Unlocked")
+    assert pump(lambda: overlay.label("text") == "Unlocked")
     assert pump(lambda: not overlay.visible, timeout=2.5)
 
 
@@ -369,8 +541,7 @@ def test_an_old_notice_is_not_shown_at_start(tmp_path: Path, voice: Voice) -> No
     try:
         assert not pump(lambda: Shown(app).visible, timeout=0.5)
     finally:
-        for window in app.get_windows():
-            window.destroy()
+        close(app)
 
 
 def test_hides_when_the_dictation_process_dies(voice: Voice, overlay: Shown) -> None:
@@ -436,8 +607,10 @@ def _focused_title() -> str | None:
     return None
 
 
-def test_keyboard_stays_with_the_focused_window(voice: Voice, overlay: Shown) -> None:
-    focused = _focused_title()
+def test_keyboard_stays_with_the_focused_window(
+    voice: Voice, overlay: Shown, below: Below
+) -> None:
+    del below  # focused, under the overlay
     voice.record(int(time.time()))
     assert pump(overlay.window.get_mapped)
     assert (
@@ -445,7 +618,7 @@ def test_keyboard_stays_with_the_focused_window(voice: Voice, overlay: Shown) ->
         == Gtk4LayerShell.KeyboardMode.NONE
     )
     _ = pump(lambda: False, timeout=0.3)
-    assert _focused_title() == focused
+    assert _focused_title() == "below"
 
 
 def test_stays_on_screen_across_a_workspace_switch(
@@ -471,7 +644,7 @@ def test_drag_by_the_badge_follows_the_pointer_and_the_place_is_kept(
     assert pump(overlay.window.get_mapped)
     _ = pump(lambda: False, timeout=0.3)  # the input region follows a paint
     x, y = overlay.centre("badge")
-    drag((x, y), (-300, -200))
+    drag(overlay.window, (x, y), (-300, -200))
     assert overlay.centre("badge") == (x - 300, y - 200)
 
     again = start(voice.dir, tmp_path / "place.json")
@@ -481,8 +654,7 @@ def test_drag_by_the_badge_follows_the_pointer_and_the_place_is_kept(
         _ = pump(lambda: False, timeout=0.2)
         assert shown.centre("badge") == (x - 300, y - 200)
     finally:
-        for window in again.get_windows():
-            window.destroy()
+        close(again)
 
 
 def test_a_drag_past_the_right_edge_keeps_the_pill_on_the_output(
@@ -491,7 +663,7 @@ def test_a_drag_past_the_right_edge_keeps_the_pill_on_the_output(
     voice.record(int(time.time()))
     assert pump(overlay.window.get_mapped)
     _ = pump(lambda: False, timeout=0.3)  # the input region follows a paint
-    drag(overlay.centre("badge"), (OUTPUT[0], 0))
+    drag(overlay.window, overlay.centre("badge"), (OUTPUT[0], 0))
     assert overlay.bounds("pill")[2] <= OUTPUT[0]
 
     # its saved place, and a longer text in the next dictation, keep it on too
@@ -504,20 +676,107 @@ def test_a_drag_past_the_right_edge_keeps_the_pill_on_the_output(
         _ = pump(lambda: False, timeout=0.2)
         assert shown.bounds("pill")[2] <= OUTPUT[0]
     finally:
-        for window in again.get_windows():
-            window.destroy()
+        close(again)
 
 
-def test_a_press_on_the_text_passes_through(voice: Voice, overlay: Shown) -> None:
+def test_a_saved_place_past_the_edge_starts_on_the_output(
+    tmp_path: Path, voice: Voice
+) -> None:
+    # a place saved for a wider output, or for a narrower pill
+    _ = (tmp_path / "place.json").write_text(json.dumps({"left": 1200, "bottom": 24}))
+    voice.record(int(time.time()))
+    app = start(voice.dir, tmp_path / "place.json")
+    try:
+        shown = Shown(app)
+        assert pump(shown.window.get_mapped)
+        _ = pump(lambda: False, timeout=0.3)
+        assert shown.bounds("pill")[2] <= OUTPUT[0]
+        assert shown.window.get_width() == OUTPUT[0]
+    finally:
+        close(app)
+
+
+def test_a_click_on_the_target_locks_it(
+    tmp_path: Path, voice: Voice, overlay: Shown, locks: Path
+) -> None:
+    voice.record(int(time.time()))
+    assert pump(overlay.window.get_mapped)
+    _ = pump(lambda: False, timeout=0.3)  # the input region follows a paint
+    badge = overlay.centre("badge")
+    drag(overlay.window, overlay.centre("target"), (0, 0))
+    assert pump(lambda: ran(locks) == ["lock-shown"])
+    assert overlay.centre("badge") == badge  # a click moves nothing
+    assert not (tmp_path / "place.json").exists()
+
+
+def test_a_click_on_a_locked_target_unlocks_it(
+    voice: Voice, overlay: Shown, locks: Path
+) -> None:
+    voice.state("recording", int(time.time()), target=LOCKED)
+    assert pump(overlay.window.get_mapped)
+    _ = pump(lambda: False, timeout=0.3)
+    drag(overlay.window, overlay.centre("target"), (0, 0))
+    assert pump(lambda: ran(locks) == ["unlock"])
+
+
+def test_a_click_on_the_timer_does_not_lock(
+    voice: Voice, overlay: Shown, locks: Path
+) -> None:
+    voice.record(int(time.time()))
+    assert pump(overlay.window.get_mapped)
+    _ = pump(lambda: False, timeout=0.3)
+    drag(overlay.window, overlay.centre("status"), (0, 0))
+    assert not pump(lambda: ran(locks) != [], timeout=0.5)
+
+
+def test_the_lock_chip_stays_while_idle_and_a_click_unlocks(
+    voice: Voice, overlay: Shown, locks: Path
+) -> None:
+    voice.state("idle", target=LOCKED)
+    assert pump(lambda: overlay.visible)
+    assert overlay.label("lock") == LOCK
+    assert overlay.label("target") == "voice-claude"
+    text_area = overlay.widget("text").get_parent()
+    assert text_area is not None
+    assert not text_area.get_visible()
+    assert pump(lambda: not overlay.visible, timeout=2.0) is False  # it stays
+    drag(overlay.window, overlay.centre("badge"), (0, 0))
+    assert pump(lambda: ran(locks) == ["unlock"])
+    voice.state("idle")  # voice-lock unlocked it
+    assert pump(lambda: not overlay.visible)
+
+
+def test_after_a_sent_dictation_the_lock_chip_comes_back(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.state("recording", int(time.time()), target=LOCKED)
+    voice.event("final", "check the build")
+    assert pump(lambda: overlay.visible)
+    voice.state("idle", delivered="sent", target=LOCKED)
+    assert pump(lambda: overlay.label("status") == "Sent")
+    text_area = overlay.widget("text").get_parent()
+    assert text_area is not None
+    assert pump(lambda: not text_area.get_visible(), timeout=2.5)  # the chip
+    assert overlay.visible
+    assert overlay.label("target") == "voice-claude"
+
+
+def test_a_press_on_the_text_passes_through(
+    voice: Voice, overlay: Shown, below: Below
+) -> None:
     voice.record(int(time.time()))
     voice.event("final", "Some dictated text to press on.")
     assert pump(lambda: overlay.label("text").startswith("Some"))
     _ = pump(lambda: False, timeout=0.3)
     before = overlay.centre("pill")
-    drag(overlay.centre("text"), (-200, -150))
+    drag(below, overlay.centre("text"), (-200, -150))
+    assert pump(lambda: below.presses() == 1)
     assert overlay.centre("pill") == before
 
 
 if __name__ == "__main__":
-    x, y, dx, dy = (float(v) for v in sys.argv[1:5])
-    _pointer_drag(x, y, dx, dy)
+    if sys.argv[1:] == ["--below"]:
+        _below_window()
+    else:
+        x, y, dx, dy = (float(v) for v in sys.argv[1:5])
+        _pointer_drag(x, y, dx, dy)

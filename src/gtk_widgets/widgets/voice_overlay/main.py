@@ -7,13 +7,14 @@ import math
 import os
 import signal
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from html import escape
 from pathlib import Path
 from typing import override
 
 import cairo
-from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell, Pango
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Graphene, Gtk, Gtk4LayerShell, Pango
 
 from gtk_widgets.lib.parse import ParseError
 from gtk_widgets.lib.theme import colors, render_css
@@ -33,9 +34,14 @@ from gtk_widgets.widgets.voice_overlay.parse import Position, VoiceState
 
 STYLE_CSS = Path(__file__).with_name("style.css")
 
-PILL_MAX_WIDTH = 680
+# One width while it shows a dictation, so nothing in it moves sideways; the
+# lock chip between dictations shares its left edge, so the lock stays put.
+PILL_WIDTH = 680
 BOTTOM_GAP = 24  # pill above the output's bottom edge, by default
 TEXT_LINES = 3
+# fixed slots in the badge: the longest status ("Finalizing…"), a target's name
+STATUS_CHARS = 11
+TARGET_CHARS = 14
 # the pill's own width beside its badge and text: .pill padding and border
 # (style.css), and the box spacing between them
 PILL_CHROME = 2 * 16 + 2 + 12
@@ -46,17 +52,27 @@ ERROR_MS = 3000
 NOTICE_MS = 1500
 # a notice older than this at startup is the last session's: not shown
 NOTICE_FRESH_MS = 3000
+# a press that moves less than this is a click, not a drag (logical px)
+CLICK_SLOP = 3
+# the voice repo's lock toggle; a click on the pill runs it
+LOCK_COMMAND = (str(Path.home() / ".local/bin/voice-lock"),)
+LOCK_SHOWN = "lock-shown"  # lock the target state.json shows
+UNLOCK = "unlock"
 
 GLYPH_WARN = "\U000f036d"  # nf-md-microphone_off
 GLYPH_ERROR = "\U000f0159"  # nf-md-close_circle
 GLYPH_DONE = "\U000f012c"  # nf-md-check
 GLYPH_COPIED = "\U000f018f"  # nf-md-content_copy
 GLYPH_LOCK = "\U000f033e"  # nf-md-lock
+GLYPH_UNLOCKED = "\U000f033f"  # nf-md-lock_open
 
 
 class Overlay(Gtk.Application):
     def __init__(
-        self, voice_dir: Path = VOICE_DIR, position_file: Path = POSITION_FILE
+        self,
+        voice_dir: Path = VOICE_DIR,
+        position_file: Path = POSITION_FILE,
+        lock_command: Sequence[str] = LOCK_COMMAND,
     ) -> None:
         super().__init__(application_id="dev.dotfiles.voice-overlay")
         self._voice_dir = voice_dir
@@ -70,6 +86,10 @@ class Overlay(Gtk.Application):
         self._region: tuple[int, int, int, int] | None = None
         self._position = load_position(position_file)
         self._drag_from: Position | None = None
+        # where a press began, and the place before it: a click puts it back
+        self._press: tuple[float, float] = (0, 0)
+        self._place_before: Position | None = None
+        self._lock_command = tuple(lock_command)
         # the dictation's start: voice moves `since` at every state change
         # (a mute, an unmute), and the timer must not restart then
         self._started = 0
@@ -84,6 +104,7 @@ class Overlay(Gtk.Application):
         palette = colors()
         self._text_colour = f"#{palette['TEXT']}"
         self._draft_colour = f"#{palette['OVERLAY1']}"
+        self._warn_colour = f"#{palette['YELLOW']}"
         self._build()
         for sig in (signal.SIGTERM, signal.SIGINT):
             _ = GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, self._quit)
@@ -102,6 +123,20 @@ class Overlay(Gtk.Application):
     def _quit(self) -> bool:
         self.quit()
         return GLib.SOURCE_REMOVE
+
+    @override
+    def do_shutdown(self) -> None:
+        self.stop()
+        Gtk.Application.do_shutdown(self)
+
+    def stop(self) -> None:
+        """Stop watching the voice files and drop the pending timers, so
+        nothing shows the window again."""
+        if self._monitor is not None:
+            _ = self._monitor.cancel()
+            self._monitor = None
+        self._set_ticking(on=False)
+        self._cancel_hide()
 
     # ---- window ----
 
@@ -125,22 +160,7 @@ class Overlay(Gtk.Application):
         Gtk4LayerShell.set_exclusive_zone(win, -1)
         self._win = win
 
-        self._dot = Gtk.Box(valign=Gtk.Align.CENTER)
-        self._dot.add_css_class("dot")
-        # a CSS ring: Gtk.Spinner needs process-working-symbolic, which the
-        # icon theme may lack (blank, here)
-        self._spinner = Gtk.Box(valign=Gtk.Align.CENTER)
-        self._spinner.add_css_class("spinner")
-        self._icon = Gtk.Label()
-        self._icon.add_css_class("icon")
-        self._status = Gtk.Label()
-        self._status.add_css_class("status")
-        self._target = Gtk.Label()
-        self._target.add_css_class("target")
-        badge = Gtk.Box(spacing=8, valign=Gtk.Align.START)
-        badge.add_css_class("badge")
-        for w in (self._dot, self._spinner, self._icon, self._status, self._target):
-            badge.append(w)
+        badge = self._build_badge()
         badge.set_cursor_from_name("grab")
         # On the window, not the moving badge: offsets in the badge's own
         # coordinates shift as it moves. Only the badge takes clicks (the
@@ -169,27 +189,86 @@ class Overlay(Gtk.Application):
         win.set_child(pill)
         _ = win.connect("realize", self._on_realize)
 
+    def _build_badge(self) -> Gtk.Box:
+        self._dot = Gtk.Box(valign=Gtk.Align.CENTER)
+        self._dot.add_css_class("dot")
+        # a CSS ring: Gtk.Spinner needs process-working-symbolic, which the
+        # icon theme may lack (blank, here)
+        self._spinner = Gtk.Box(valign=Gtk.Align.CENTER)
+        self._spinner.add_css_class("spinner")
+        self._icon = Gtk.Label()
+        self._icon.add_css_class("icon")
+        # the dot, the spinner or an icon, in one slot of its own width
+        mark = Gtk.Box(halign=Gtk.Align.CENTER)
+        mark.add_css_class("mark")
+        for w in (self._dot, self._spinner, self._icon):
+            w.set_halign(Gtk.Align.CENTER)
+            w.set_hexpand(True)
+            mark.append(w)
+        self._mark = mark
+        self._status = Gtk.Label(
+            width_chars=STATUS_CHARS, max_width_chars=STATUS_CHARS, xalign=0
+        )
+        self._status.set_ellipsize(Pango.EllipsizeMode.END)
+        self._status.add_css_class("status")
+        # The lock first, at the pill's left edge, and the target beside it:
+        # a click on either locks or unlocks it.
+        self._lock = Gtk.Label()
+        self._lock.add_css_class("lock")
+        self._lock.set_cursor_from_name("pointer")
+        self._target = Gtk.Label(
+            width_chars=TARGET_CHARS, max_width_chars=TARGET_CHARS, xalign=0
+        )
+        self._target.set_ellipsize(Pango.EllipsizeMode.END)
+        self._target.add_css_class("target")
+        self._target.set_cursor_from_name("pointer")
+        # at the bottom, beside the newest line: the text grows upwards
+        badge = Gtk.Box(spacing=8, valign=Gtk.Align.END)
+        badge.add_css_class("badge")
+        for w in (self._lock, self._target, mark, self._status):
+            badge.append(w)
+        return badge
+
     def _place(self) -> None:
-        """Default: bottom-centre. Dragged: the pill's saved distance from the
-        output's left and bottom edges, moved in as far as the pill at its
-        size needs to stay on the output (it grows to the right)."""
-        pill, pos = self._pill, self._position
+        """The pill's left edge and its distance from the output's bottom:
+        bottom-centre by default, else where it was dragged to, moved in as
+        far as it must to stay on the output."""
+        pill = self._pill
         pill.set_valign(Gtk.Align.END)
-        pill.set_halign(Gtk.Align.CENTER if pos is None else Gtk.Align.START)
-        if pos is not None:
-            pos = self._fit(pos)
-        pill.set_margin_start(0 if pos is None else pos.left)
-        pill.set_margin_bottom(BOTTOM_GAP if pos is None else pos.bottom)
+        pill.set_halign(Gtk.Align.START)
+        pos = self._fit(self._position or self._default_place())
+        pill.set_margin_start(pos.left)
+        pill.set_margin_bottom(pos.bottom)
+
+    def _output_size(self) -> tuple[int, int] | None:
+        # The output's, not the window's: GTK grows the window past the output
+        # to fit a pill pushed past its edge, and the window then can't tell.
+        display = self._win.get_display()
+        surface = self._win.get_surface()
+        monitor = display.get_monitor_at_surface(surface) if surface else None
+        if monitor is None:
+            first = display.get_monitors().get_item(0)
+            monitor = first if isinstance(first, Gdk.Monitor) else None
+        if monitor is None:
+            return None
+        geometry = monitor.get_geometry()
+        return geometry.width, geometry.height
+
+    def _default_place(self) -> Position:
+        size = self._output_size()
+        width = size[0] if size else PILL_WIDTH
+        return Position((width - PILL_WIDTH) // 2, BOTTOM_GAP)
 
     def _fit(self, pos: Position) -> Position:
-        # the pill's own size: past the output's edge GTK allocates it less
-        _, width, _, _ = self._pill.measure(Gtk.Orientation.HORIZONTAL, -1)
+        size = self._output_size()
+        if size is None:
+            return Position(max(pos.left, 0), max(pos.bottom, 0))
+        # the full width, also for the chip: it can grow into the pill at once
+        _, natural, _, _ = self._pill.measure(Gtk.Orientation.HORIZONTAL, -1)
+        width = max(PILL_WIDTH, natural)
         _, height, _, _ = self._pill.measure(Gtk.Orientation.VERTICAL, width)
-        room_x = self._win.get_width() - width
-        room_y = self._win.get_height() - height
-        # before the window has its size, and for a saved place off this output
-        left = max(pos.left, 0) if room_x <= 0 else min(max(pos.left, 0), room_x)
-        bottom = max(pos.bottom, 0) if room_y <= 0 else min(max(pos.bottom, 0), room_y)
+        left = min(max(pos.left, 0), max(size[0] - width, 0))
+        bottom = min(max(pos.bottom, 0), max(size[1] - height, 0))
         return Position(left, bottom)
 
     def _on_realize(self, win: Gtk.Window) -> None:
@@ -217,10 +296,15 @@ class Overlay(Gtk.Application):
         if box != self._region:
             self._region = box
             surface.set_input_region(cairo.Region(cairo.RectangleInt(*box)))
+            # the region goes to the compositor with the next frame; a still
+            # pill (the lock chip) draws none by itself
+            self._win.queue_draw()
 
     # ---- dragging ----
 
-    def _on_drag_begin(self, _gesture: Gtk.GestureDrag, _x: float, _y: float) -> None:
+    def _on_drag_begin(self, _gesture: Gtk.GestureDrag, x: float, y: float) -> None:
+        self._press = (x, y)
+        self._place_before = self._position
         ok, rect = self._pill.compute_bounds(self._win)
         if ok:  # where it is now, centred or placed
             bottom = self._win.get_height() - rect.get_y() - rect.get_height()
@@ -236,10 +320,36 @@ class Overlay(Gtk.Application):
         )
         self._place()
 
-    def _on_drag_end(self, _gesture: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
+    def _on_drag_end(self, _gesture: Gtk.GestureDrag, dx: float, dy: float) -> None:
         self._drag_from = None
-        if self._position is not None:
+        if math.hypot(dx, dy) < CLICK_SLOP:
+            self._position = self._place_before  # a click moves nothing
+            self._place()
+            self._on_click(*self._press)
+        elif self._position is not None:
             save_position(self._position_file, self._position)
+
+    def _on_click(self, x: float, y: float) -> None:
+        state = self._state
+        if state is None or state.target is None:
+            return
+        if self._shown == "locked":
+            self._run_lock(UNLOCK)  # the chip is the lock
+            return
+        point = Graphene.Point()
+        point.x, point.y = x, y
+        for widget in (self._lock, self._target):
+            ok, rect = widget.compute_bounds(self._win)
+            if ok and rect.contains_point(point):
+                self._run_lock(UNLOCK if state.target.locked else LOCK_SHOWN)
+                return
+
+    def _run_lock(self, action: str) -> None:
+        # voice-lock writes state.json and its notice; the pill follows them
+        proc = Gio.Subprocess.new(
+            [*self._lock_command, action], Gio.SubprocessFlags.NONE
+        )
+        proc.wait_async(None, None)
 
     # ---- the voice files ----
 
@@ -301,10 +411,17 @@ class Overlay(Gtk.Application):
                 self._show(
                     "notice", None, state.notice.text if state.notice else "", NOTICE_MS
                 )
+            case "idle" if self._hide_id:
+                pass  # what it shows runs out its time
+            case "idle" if state.target is not None and state.target.locked:
+                self._show("locked", None, "")
+            case "idle" if self._shown == "locked":
+                _ = self._hide()  # unlocked
             case "idle":
-                pass  # hidden, or what it shows runs out its time
+                pass  # hidden
             case "recording" if state.muted:
-                self._show("muted", GLYPH_WARN, "Mic silent — muted?")
+                # the timer goes on; the warning is in the text
+                self._show("muted", GLYPH_WARN, self._elapsed())
             case "recording":
                 self._show("recording", None, self._elapsed())
             case "transcribing":
@@ -314,10 +431,14 @@ class Overlay(Gtk.Application):
         self._set_ticking(on=self._shown in ("recording", "muted", "transcribing"))
         if self._shown is None:
             return
-        self._text_area.set_visible(self._shown != "notice")
+        chip = self._shown == "locked"
+        self._text_area.set_visible(not chip)
+        self._mark.set_visible(not chip)
+        self._status.set_visible(not chip)
+        self._pill.set_size_request(-1 if chip else PILL_WIDTH, -1)
+        self._set_target(state)  # the badge's width first: the text takes the rest
         self._set_text(state)
         self._place()
-        self._set_target(state)
 
     def _show_end(self, state: VoiceState) -> None:
         """The dictation ended: how voice handed its text over."""
@@ -337,15 +458,15 @@ class Overlay(Gtk.Application):
                 _ = self._hide()
 
     def _set_target(self, state: VoiceState) -> None:
-        target = state.target if self._shown not in ("error", "notice") else None
-        self._target.set_visible(target is not None)
-        match target:
-            case None:
-                self._target.set_label("")
-            case _ if target.locked:
-                self._target.set_label(f"{GLYPH_LOCK} → {target.label}")
-            case _:
-                self._target.set_label(f"→ {target.label}")
+        # always in place, also with no target, so nothing beside it moves
+        target = state.target if self._shown != "error" else None
+        locked = target is not None and target.locked
+        self._lock.set_label(GLYPH_LOCK if locked else GLYPH_UNLOCKED)
+        if locked:
+            self._lock.add_css_class("on")
+        else:
+            self._lock.remove_css_class("on")
+        self._target.set_label(target.label if target else "")
 
     def _new_notice(self, state: VoiceState) -> bool:
         notice = state.notice
@@ -368,6 +489,7 @@ class Overlay(Gtk.Application):
 
     def _badge_as(self, kind: str, glyph: str | None, status: str) -> None:
         for name in (
+            "locked",
             "recording",
             "muted",
             "transcribing",
@@ -389,45 +511,61 @@ class Overlay(Gtk.Application):
     def _set_text(self, state: VoiceState) -> None:
         t = self._transcript
         self._fade.set_visible(False)
-        self._text.set_width_chars(1)  # a cut text widens it: _tail_start
+        chars = self._text_chars()
+        # the text takes all the pill leaves beside the badge, at any length
+        self._text.set_width_chars(chars)
+        self._text.set_max_width_chars(chars)
         if state.state == "error":
             self._text.set_markup(escape(state.detail or "dictation failed"))
             return
         if self._shown == "copied" and state.detail:
             self._text.set_markup(escape(state.detail))  # why it wasn't sent
             return
+        if self._shown == "notice" and state.notice:
+            self._text.set_markup(escape(state.notice.text))
+            return
+        warning = (
+            f'<span foreground="{self._warn_colour}">Mic silent — muted?</span>'
+            if self._shown == "muted"
+            else ""
+        )
         if not t.committed and not t.draft:
             self._text.set_markup(
-                f'<span foreground="{self._draft_colour}">Listening…</span>'
+                warning or f'<span foreground="{self._draft_colour}">Listening…</span>'
             )
             return
         committed = f"{t.committed} " if t.committed and t.draft else t.committed
-        cut = self._tail_start(committed + t.draft)
+        # the warning's line counts in the last lines shown
+        cut = self._tail_start(
+            committed + t.draft + ("\n" + "x" * 19 if warning else ""), chars
+        )
         self._fade.set_visible(cut > 0)
         self._text.set_markup(
             f'<span foreground="{self._text_colour}">{escape(committed[cut:])}</span>'
             f'<span foreground="{self._draft_colour}">'
             f"{escape(t.draft[max(0, cut - len(committed)) :])}</span>"
+            + (f"\n{warning}" if warning else "")
         )
 
-    def _tail_start(self, text: str) -> int:
-        """Where the last TEXT_LINES lines of text begin. Sets the label's wrap
-        width to what the pill leaves beside the badge; a text of more than
-        one line takes all of it, so this layout wraps as the label does."""
+    def _char_width(self) -> int:
         metrics = self._text.get_pango_context().get_metrics(None, None)
-        char = max(
+        return max(
             metrics.get_approximate_char_width(), metrics.get_approximate_digit_width()
         )
+
+    def _text_chars(self) -> int:
+        """What the pill leaves beside the badge, in characters."""
         _, badge, _, _ = self._badge.measure(Gtk.Orientation.HORIZONTAL, -1)
-        room = (PILL_MAX_WIDTH - PILL_CHROME - badge) * Pango.SCALE
-        chars = max(1, room // char)
-        self._text.set_max_width_chars(chars)
+        room = (PILL_WIDTH - PILL_CHROME - badge) * Pango.SCALE
+        return max(1, room // self._char_width())
+
+    def _tail_start(self, text: str, chars: int) -> int:
+        """Where the last TEXT_LINES lines of text begin, wrapped as the label
+        wraps it."""
         layout = self._text.create_pango_layout(text)
         layout.set_wrap(Pango.WrapMode.WORD)
-        layout.set_width(char * chars)
+        layout.set_width(self._char_width() * chars)
         lines = layout.get_line_count()
-        # cut, the tail may wrap shorter: keep the pill at its full width
-        self._text.set_width_chars(chars if lines > TEXT_LINES else 1)
         if lines <= TEXT_LINES:
             return 0
         line = layout.get_line_readonly(lines - TEXT_LINES)
@@ -456,13 +594,22 @@ class Overlay(Gtk.Application):
             self._cancel_hide()
             _ = self._hide()
             return GLib.SOURCE_REMOVE
-        if self._shown == "recording":
+        if self._shown in ("recording", "muted"):
             self._status.set_label(self._elapsed())
         return GLib.SOURCE_CONTINUE
 
     def _hide(self) -> bool:
         self._hide_id = 0
         self._shown = None
+        state = self._state
+        if (
+            state is not None
+            and state.state == "idle"
+            and state.target is not None
+            and state.target.locked
+        ):
+            self._render()  # back to the lock chip
+            return GLib.SOURCE_REMOVE
         self._region = None  # a remapped surface needs it again
         self._win.set_visible(False)
         return GLib.SOURCE_REMOVE
