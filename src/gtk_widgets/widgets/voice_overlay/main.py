@@ -263,10 +263,14 @@ class Overlay(Gtk.Application):
         size = self._output_size()
         if size is None:
             return Position(max(pos.left, 0), max(pos.bottom, 0))
-        # the full width, also for the chip: it can grow into the pill at once
-        _, natural, _, _ = self._pill.measure(Gtk.Orientation.HORIZONTAL, -1)
-        width = max(PILL_WIDTH, natural)
-        _, height, _, _ = self._pill.measure(Gtk.Orientation.VERTICAL, width)
+        # the full width, also for the chip: it can grow into the pill at once.
+        # A measure counts the pill's margins, its place now: without them.
+        pill = self._pill
+        across = pill.get_margin_start() + pill.get_margin_end()
+        _, natural, _, _ = pill.measure(Gtk.Orientation.HORIZONTAL, -1)
+        width = max(PILL_WIDTH, natural - across)
+        _, height, _, _ = pill.measure(Gtk.Orientation.VERTICAL, width + across)
+        height -= pill.get_margin_top() + pill.get_margin_bottom()
         left = min(max(pos.left, 0), max(size[0] - width, 0))
         bottom = min(max(pos.bottom, 0), max(size[1] - height, 0))
         return Position(left, bottom)

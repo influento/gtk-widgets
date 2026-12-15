@@ -696,6 +696,32 @@ def test_a_saved_place_past_the_edge_starts_on_the_output(
         close(app)
 
 
+def test_a_saved_place_right_of_centre_stays_put_while_it_updates(
+    tmp_path: Path, voice: Voice
+) -> None:
+    # right of centre and high up: a place inside the output, nowhere near
+    # its edges, kept through every update
+    left, bottom = 400, 400
+    _ = (tmp_path / "place.json").write_text(
+        json.dumps({"left": left, "bottom": bottom})
+    )
+    voice.record(int(time.time()))
+    app = start(voice.dir, tmp_path / "place.json")
+    try:
+        shown = Shown(app)
+        assert pump(shown.window.get_mapped)
+        places: list[tuple[float, float]] = []
+        for text in ("So.", "So... like I am", "So... like I am recording it"):
+            voice.event("partial", text)
+            assert pump(lambda text=text: shown.label("text").endswith(text[-6:]))
+            _ = pump(lambda: False, timeout=0.2)
+            pill = shown.bounds("pill")
+            places.append((pill[0], OUTPUT[1] - pill[3]))
+        assert places == [(left, bottom)] * 3
+    finally:
+        close(app)
+
+
 def test_a_click_on_the_target_locks_it(
     tmp_path: Path, voice: Voice, overlay: Shown, locks: Path
 ) -> None:
