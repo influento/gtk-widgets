@@ -67,6 +67,7 @@ GLYPH_DONE = "\U000f012c"  # nf-md-check
 GLYPH_COPIED = "\U000f018f"  # nf-md-content_copy
 GLYPH_LOCK = "\U000f033e"  # nf-md-lock
 GLYPH_UNLOCKED = "\U000f033f"  # nf-md-lock_open
+GLYPH_INFO = "\U000f02fd"  # nf-md-information_outline
 
 
 class Overlay(Gtk.Application):
@@ -403,6 +404,7 @@ class Overlay(Gtk.Application):
             old is None or old.state in ("idle", "error", "transcribing")
         ):
             self._started = new.since
+            self._aside = ""
             # a new dictation: voice truncates live.jsonl for it
             self._transcript = Transcript()
             self._tail.rewind()
@@ -423,7 +425,7 @@ class Overlay(Gtk.Application):
                 self._cancel_hide()
                 self._shown = None  # a second notice gets its own time
                 # its text goes beside; the mark keeps the badge's width
-                self._show("notice", GLYPH_WARN, "", NOTICE_MS)
+                self._show("notice", GLYPH_INFO, "", NOTICE_MS)
             case "idle" if self._hide_id:
                 pass  # what it shows runs out its time
             case "idle" if state.target is not None and state.target.locked:
@@ -468,6 +470,7 @@ class Overlay(Gtk.Application):
 
     def _show_end(self, state: VoiceState) -> None:
         """The dictation ended: how voice handed its text over."""
+        self._aside = ""  # a reason belongs to its dictation
         match state.delivered:
             case "pasted":
                 self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
@@ -651,6 +654,10 @@ class Overlay(Gtk.Application):
             return GLib.SOURCE_REMOVE
         if self._shown in ("recording", "muted"):
             self._status.set_label(self._elapsed())
+            if self._aside and time.monotonic() >= self._aside_until:
+                self._aside = ""  # its time is up, also with nothing said since
+                if state is not None:
+                    self._set_text(state)
         return GLib.SOURCE_CONTINUE
 
     def _hide(self) -> bool:

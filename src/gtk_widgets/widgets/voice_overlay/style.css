@@ -73,7 +73,7 @@
 }
 
 .transcribing .status { color: @@BLUE@@; }
-.muted .status, .muted .icon { color: @@YELLOW@@; }
+.muted .status, .muted .icon, .notice .icon { color: @@YELLOW@@; }
 .error .status, .error .icon, .error .text { color: @@RED@@; }
 .done .status, .done .icon { color: @@GREEN@@; }
 .copied .status, .copied .icon { color: @@PEACH@@; }

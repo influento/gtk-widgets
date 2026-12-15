@@ -48,6 +48,7 @@ LOCKED: Mapping[str, str | int | bool] = {
 }
 LOCK = "\U000f033e"  # main.GLYPH_LOCK
 UNLOCKED = "\U000f033f"  # main.GLYPH_UNLOCKED
+INFO = "\U000f02fd"  # main.GLYPH_INFO
 # a value in state.json, as voice-status writes it
 type Field = str | int | bool | Mapping[str, str | int | bool] | None
 
@@ -813,6 +814,48 @@ def test_a_refused_lock_while_recording_says_why(voice: Voice, overlay: Shown) -
     why = "Can't lock: Ghostty isn't integrated"
     voice.record(int(time.time()), notice={"text": why, "at": int(time.time() * 1000)})
     assert pump(lambda: why in overlay.label("text"))
+
+
+def test_a_refused_lock_reason_goes_after_its_time_while_quiet(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    voice.event("final", "hello world")
+    assert pump(lambda: overlay.label("text") == "hello world")
+    why = "Can't lock: Ghostty isn't integrated"
+    voice.record(int(time.time()), notice={"text": why, "at": int(time.time() * 1000)})
+    assert pump(lambda: why in overlay.label("text"))
+    # nothing more is said or written: it goes by itself
+    assert pump(lambda: overlay.label("text") == "hello world", timeout=3.0)
+
+
+def test_a_refused_lock_reason_stays_with_its_dictation(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    voice.event("final", "first")
+    assert pump(lambda: overlay.label("text") == "first")
+    why = "Can't lock: Ghostty isn't integrated"
+    voice.record(int(time.time()), notice={"text": why, "at": int(time.time() * 1000)})
+    assert pump(lambda: why in overlay.label("text"))
+    voice.state("idle", delivered="pasted", target=TARGET)
+    assert pump(lambda: overlay.label("status") == "Pasted")
+    assert overlay.label("text") == "first"
+    voice.truncate()
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.label("text") == "Listening…")
+
+
+def test_a_refused_lock_shows_no_microphone(voice: Voice, overlay: Shown) -> None:
+    voice.state(
+        "idle",
+        notice={
+            "text": "Can't lock: Telegram isn't integrated",
+            "at": int(time.time() * 1000),
+        },
+    )
+    assert pump(lambda: "Can't lock" in overlay.label("text"))
+    assert overlay.label("icon") == INFO
 
 
 def test_a_notice_seen_while_recording_does_not_come_back_after_sent(
