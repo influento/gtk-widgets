@@ -50,6 +50,8 @@ PASTED_MS = 400
 DELIVERED_MS = 1500
 ERROR_MS = 3000
 NOTICE_MS = 1500
+# voice-lock's notices of a toggle: the chip's closed or open lock says them
+LOCK_NOTICES = ("Locked", "Unlocked")
 # a notice older than this at startup is the last session's: not shown
 NOTICE_FRESH_MS = 3000
 # a press that moves less than this is a click, not a drag (logical px)
@@ -433,7 +435,11 @@ class Overlay(Gtk.Application):
         self._set_ticking(on=self._shown in ("recording", "muted", "transcribing"))
         if self._shown is None:
             return
-        chip = self._shown == "locked"
+        chip = self._shown == "locked" or (
+            self._shown == "notice"
+            and state.notice is not None
+            and state.notice.text in LOCK_NOTICES
+        )
         self._text_area.set_visible(not chip)
         self._mark.set_visible(not chip)
         self._status.set_visible(not chip)

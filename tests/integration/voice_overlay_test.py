@@ -110,7 +110,7 @@ class Shown:
     def label(self, css_class: str) -> str:
         w = self.widget(css_class)
         assert isinstance(w, Gtk.Label)
-        return w.get_text() if w.get_visible() else ""
+        return w.get_text() if w.is_visible() else ""
 
     @property
     def visible(self) -> bool:
@@ -523,16 +523,28 @@ def test_copied_shows_why(voice: Voice, overlay: Shown) -> None:
     assert pump(lambda: not overlay.visible, timeout=2.5)
 
 
-def test_a_notice_shows_briefly_while_idle(voice: Voice, overlay: Shown) -> None:
+def test_a_lock_toggle_shows_only_the_lock(voice: Voice, overlay: Shown) -> None:
     now_ms = int(time.time() * 1000)
-    voice.state("idle", notice={"text": "🔒 voice-claude", "at": now_ms})
+    voice.state("idle", target=LOCKED, notice={"text": "Locked", "at": now_ms})
     assert pump(lambda: overlay.visible)
-    assert overlay.label("text") == "🔒 voice-claude"
-    assert overlay.label("status") == ""  # said once, in the text
-    assert overlay.label("target") == ""
-    voice.state("idle", notice={"text": "Unlocked", "at": now_ms + 1})
-    assert pump(lambda: overlay.label("text") == "Unlocked")
+    assert overlay.label("lock") == LOCK
+    assert overlay.label("target") == LOCKED["label"]
+    assert overlay.label("text") == ""  # the closed lock says it
     assert overlay.label("status") == ""
+    voice.state("idle", notice={"text": "Unlocked", "at": now_ms + 1})
+    assert pump(lambda: overlay.label("lock") == UNLOCKED)
+    assert overlay.label("text") == ""  # the open lock says it
+    assert overlay.label("status") == ""
+    assert pump(lambda: not overlay.visible, timeout=2.5)
+
+
+def test_a_refused_lock_says_why_briefly(voice: Voice, overlay: Shown) -> None:
+    now_ms = int(time.time() * 1000)
+    why = "Can't lock: Chrome isn't integrated"
+    voice.state("idle", notice={"text": why, "at": now_ms})
+    assert pump(lambda: overlay.visible)
+    assert overlay.label("text") == why
+    assert overlay.label("status") == ""  # said once, in the text
     assert pump(lambda: not overlay.visible, timeout=2.5)
 
 
