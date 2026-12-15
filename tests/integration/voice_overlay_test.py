@@ -807,6 +807,111 @@ def test_after_a_sent_dictation_the_lock_chip_comes_back(
     assert overlay.label("target") == "voice-claude"
 
 
+def test_a_refused_lock_while_recording_says_why(voice: Voice, overlay: Shown) -> None:
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.label("text") == "Listening…")
+    why = "Can't lock: Ghostty isn't integrated"
+    voice.record(int(time.time()), notice={"text": why, "at": int(time.time() * 1000)})
+    assert pump(lambda: why in overlay.label("text"))
+
+
+def test_a_notice_seen_while_recording_does_not_come_back_after_sent(
+    voice: Voice, overlay: Shown
+) -> None:
+    notice: Mapping[str, str | int | bool] = {
+        "text": "Can't lock: Foo isn't integrated",
+        "at": int(time.time() * 1000),
+    }
+    voice.state("recording", int(time.time()), target=LOCKED)
+    voice.event("final", "hello")
+    assert pump(lambda: overlay.label("text") == "hello")
+    voice.state("recording", int(time.time()), target=LOCKED, notice=notice)
+    _ = pump(lambda: False, timeout=0.3)
+    voice.state("idle", delivered="sent", target=LOCKED, notice=notice)
+    assert pump(lambda: overlay.label("status") == "Sent")
+    text_area = overlay.widget("text").get_parent()
+    assert text_area is not None
+    assert pump(lambda: not text_area.get_visible(), timeout=2.5)  # the chip
+    assert not pump(text_area.get_visible, timeout=1.0)
+
+
+def test_a_click_during_an_error_does_not_lock(
+    voice: Voice, overlay: Shown, locks: Path
+) -> None:
+    voice.state("error", int(time.time()), detail="failed", target=LOCKED)
+    assert pump(lambda: overlay.label("status") == "Error")
+    _ = pump(lambda: False, timeout=0.3)
+    drag(overlay.window, overlay.centre("target"), (0, 0))
+    assert not pump(lambda: ran(locks) != [], timeout=0.5)
+
+
+def test_a_click_anywhere_on_a_new_lock_chip_unlocks(
+    voice: Voice, overlay: Shown, locks: Path
+) -> None:
+    now_ms = int(time.time() * 1000)
+    voice.state("idle", target=LOCKED, notice={"text": "Locked", "at": now_ms})
+    assert pump(lambda: overlay.label("lock") == LOCK)
+    _ = pump(lambda: False, timeout=0.3)
+    lock, target = overlay.bounds("lock"), overlay.bounds("target")
+    gap = ((lock[2] + target[0]) / 2, (lock[1] + lock[3]) / 2)
+    drag(overlay.window, gap, (0, 0))
+    assert pump(lambda: ran(locks) == ["unlock"])
+
+
+def test_a_second_error_gets_its_own_three_seconds(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.state("error", int(time.time()), detail="first error")
+    assert pump(lambda: overlay.label("text") == "first error")
+    _ = pump(lambda: False, timeout=2.2)
+    voice.state("error", int(time.time()) + 2, detail="second error")
+    assert pump(lambda: overlay.label("text") == "second error")
+    assert not pump(lambda: not overlay.visible, timeout=2.0)
+
+
+def test_a_refused_lock_keeps_the_badge_width(voice: Voice, overlay: Shown) -> None:
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.visible)
+    _ = pump(lambda: False, timeout=0.3)
+    badge = overlay.bounds("badge")
+    voice.state("idle")
+    assert pump(lambda: not overlay.visible)
+    voice.state(
+        "idle",
+        notice={
+            "text": "Can't lock: Telegram isn't integrated",
+            "at": int(time.time() * 1000),
+        },
+    )
+    assert pump(lambda: "Can't lock" in overlay.label("text"))
+    _ = pump(lambda: False, timeout=0.3)
+    assert overlay.bounds("badge") == badge
+
+
+def test_sent_with_no_text_seen_does_not_say_listening(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.state("recording", int(time.time()), target=LOCKED)
+    assert pump(lambda: overlay.label("text") == "Listening…")
+    voice.state("idle", delivered="sent", target=LOCKED)
+    assert pump(lambda: overlay.label("status") == "Sent")
+    assert overlay.label("text") == ""
+
+
+def test_a_dictation_right_after_finalizing_starts_its_own_timer(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()) - 45)
+    voice.event("final", "first")
+    assert pump(lambda: overlay.label("status") == "0:45")
+    voice.state("transcribing", int(time.time()) - 45, target=TARGET)
+    assert pump(lambda: overlay.label("status") == "Finalizing…")
+    voice.truncate()
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.label("status") in ("0:00", "0:01"))
+    assert overlay.label("text") == "Listening…"
+
+
 def test_a_press_on_the_text_passes_through(
     voice: Voice, overlay: Shown, below: Below
 ) -> None:

@@ -97,6 +97,9 @@ class Overlay(Gtk.Application):
         self._started = 0
         self._notice_at = 0  # the last notice shown
         self._last_target = ""  # the target's name, for the chip after an unlock
+        self._error_seen: tuple[int, str] = (0, "")
+        self._aside = ""  # a notice's text shown under a dictation's text, until
+        self._aside_until = 0.0
         self._monitor: Gio.FileMonitor | None = None
 
     @override
@@ -338,10 +341,11 @@ class Overlay(Gtk.Application):
 
     def _on_click(self, x: float, y: float) -> None:
         state = self._state
-        if state is None or state.target is None:
-            return
-        if self._shown == "locked":
-            self._run_lock(UNLOCK)  # the chip is the lock
+        if state is None or state.target is None or self._shown == "error":
+            return  # an error shows no target to lock
+        if self._pill.has_css_class("chip"):
+            if state.target.locked:
+                self._run_lock(UNLOCK)  # the chip is the lock
             return
         point = Graphene.Point()
         point.x, point.y = x, y
@@ -395,7 +399,9 @@ class Overlay(Gtk.Application):
         if new.state == "idle":
             # voice writes its last final before it goes idle: read it first
             self._on_stream()
-        if new.state == "recording" and (old is None or old.state in ("idle", "error")):
+        if new.state == "recording" and (
+            old is None or old.state in ("idle", "error", "transcribing")
+        ):
             self._started = new.since
             # a new dictation: voice truncates live.jsonl for it
             self._transcript = Transcript()
@@ -409,13 +415,15 @@ class Overlay(Gtk.Application):
         state = self._state
         if state is None:
             return
+        fresh = self._take_notice(state)
         match state.state:
             case "idle" if self._shown in ("recording", "muted", "transcribing"):
                 self._show_end(state)
-            case "idle" if self._new_notice(state):
+            case "idle" if fresh:
                 self._cancel_hide()
                 self._shown = None  # a second notice gets its own time
-                self._show("notice", None, "", NOTICE_MS)  # its text goes beside
+                # its text goes beside; the mark keeps the badge's width
+                self._show("notice", GLYPH_WARN, "", NOTICE_MS)
             case "idle" if self._hide_id:
                 pass  # what it shows runs out its time
             case "idle" if state.target is not None and state.target.locked:
@@ -432,7 +440,7 @@ class Overlay(Gtk.Application):
             case "transcribing":
                 self._show("transcribing", None, "Finalizing…")
             case "error":
-                self._show("error", GLYPH_ERROR, "Error", ERROR_MS)
+                self._show_error(state)
         self._set_ticking(on=self._shown in ("recording", "muted", "transcribing"))
         if self._shown is None:
             return
@@ -492,6 +500,21 @@ class Overlay(Gtk.Application):
             target.label if target else self._last_target if chip else ""
         )
 
+    def _take_notice(self, state: VoiceState) -> bool:
+        """A new notice, taken once whatever shows now; a reason (not a lock
+        toggle, which the lock says) also goes under a dictation's text."""
+        fresh = self._new_notice(state)
+        if fresh and state.notice and state.notice.text not in LOCK_NOTICES:
+            self._aside = state.notice.text
+            self._aside_until = time.monotonic() + NOTICE_MS / 1000
+        return fresh
+
+    def _show_error(self, state: VoiceState) -> None:
+        if (state.since, state.detail) != self._error_seen:
+            self._error_seen = (state.since, state.detail)
+            self._shown = None  # a new error gets its own time
+        self._show("error", GLYPH_ERROR, "Error", ERROR_MS)
+
     def _new_notice(self, state: VoiceState) -> bool:
         notice = state.notice
         if notice is None or notice.at <= self._notice_at:
@@ -548,20 +571,28 @@ class Overlay(Gtk.Application):
         if self._shown == "notice" and state.notice:
             self._text.set_markup(escape(state.notice.text))
             return
+        aside = self._aside if time.monotonic() < self._aside_until else ""
+        line = "Mic silent — muted?" if self._shown == "muted" else aside
         warning = (
-            f'<span foreground="{self._warn_colour}">Mic silent — muted?</span>'
-            if self._shown == "muted"
+            f'<span foreground="{self._warn_colour}">{escape(line)}</span>'
+            if line
             else ""
         )
         if not t.committed and not t.draft:
+            listening = self._shown in ("recording", "muted")
             self._text.set_markup(
-                warning or f'<span foreground="{self._draft_colour}">Listening…</span>'
+                warning
+                or (
+                    f'<span foreground="{self._draft_colour}">Listening…</span>'
+                    if listening
+                    else ""
+                )
             )
             return
         committed = f"{t.committed} " if t.committed and t.draft else t.committed
         # the warning's line counts in the last lines shown
         cut = self._tail_start(
-            committed + t.draft + ("\n" + "x" * 19 if warning else ""), chars
+            committed + t.draft + (f"\n{line}" if warning else ""), chars
         )
         self._fade.set_visible(cut > 0)
         self._text.set_markup(
