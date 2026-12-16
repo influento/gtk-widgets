@@ -88,8 +88,8 @@ mapfile -t PYRIGHT_PATHS < <(python3 py-gate/conf.py pyright-paths)
 # `basedpyright --writebaseline --baselinefile <path>` writes: the gate names a
 # path in a folder made for this run, so no baseline exists there. Without the
 # flag it would read .basedpyright/baseline.json.
-NO_BASELINE=$(mktemp -d)
-trap 'rm -rf "$NO_BASELINE"' EXIT
+NO_BASELINE=$(mktemp -d) TESTS_TMP=$(mktemp -d)
+trap 'rm -rf "$NO_BASELINE" "$TESTS_TMP"' EXIT
 PYRIGHT=(basedpyright -p pyrightconfig.json --baselinefile "$NO_BASELINE/baseline.json")
 
 if [ "$MODE" = "--legacy" ]; then
@@ -144,6 +144,8 @@ reached() {
   printf '%s\n' "${CHANGED[@]}" | "${UV[@]}" python py-gate/scripts/reached.py
 }
 tests() {
+  local log
+  log=$(test_log py-gate); rm -f "$log"
   [ -d tests ] || { echo "no tests/ folder: no tests ran"; return 0; }
   local args=(-c pytest.toml -q --no-header) g rc f l out files=() left=() run=() all=1
   for g in "${EXCLUDE[@]}"; do args+=(--ignore-glob "$g"); done
@@ -174,17 +176,28 @@ tests() {
       for l in "${left[@]}"; do l=${l#*$'\t'}; args+=(--ignore="${l%%$'\t'*}"); done
     fi
   fi
-  [ -z "${WORKSHOP_TEST_REPORTS:-}" ] || args+=(--junit-xml="$WORKSHOP_TEST_REPORTS/py-gate.xml" -o junit_family=xunit1)
-  # pytest runs one test at a time: test_workers has nothing to bound.
-  test_locked py-gate "$MODE" "${UV[@]}" pytest "${args[@]}"; rc=$?
-  [ "$rc" -ne "$TEST_LOCK_TIMED_OUT" ] || return 1
+  # The JUnit report: into the folder workbench names, else this run's own,
+  # which failed-tests.py reads.
+  local junit="$TESTS_TMP/py-gate.xml"
+  [ -z "${WORKSHOP_TEST_REPORTS:-}" ] || junit="$WORKSHOP_TEST_REPORTS/py-gate.xml"
+  args+=(--junit-xml="$junit" -o junit_family=xunit1)
+  # pytest runs one test at a time: test_workers has nothing to bound. Its
+  # output is written beside the log and renamed: a reader never sees half of it.
+  # shellcheck disable=SC2016  # the inner shell's $0 and $@: pytest's output into the file
+  test_locked py-gate "$MODE" sh -c 'exec "$@" > "$0" 2>&1' "$log.$$" "${UV[@]}" pytest "${args[@]}"; rc=$?
+  [ "$rc" -ne "$TEST_LOCK_TIMED_OUT" ] || { rm -f "$log.$$"; return 1; }
+  [ "$rc" -ne 0 ] || { rm -f "$log.$$"; return 0; }
+  mv -f "$log.$$" "$log"
   # 5: no test collected. With test files in tests/, a conftest or a marker hid them.
   if [ "$rc" -eq 5 ]; then
-    [ -n "$(python3 py-gate/conf.py test-files)" ] || return 0
+    [ -n "$(python3 py-gate/conf.py test-files)" ] || { rm -f "$log"; return 0; }
     # The light run left out every test file: nothing was hidden.
-    [ ${#left[@]} -eq 0 ] || [ ${#left[@]} -lt ${#files[@]} ] || return 0
+    [ ${#left[@]} -eq 0 ] || [ ${#left[@]} -lt ${#files[@]} ] || { rm -f "$log"; return 0; }
     echo "pytest collected no test, though tests/ holds test files: something in a conftest.py hides them. Remove it; leave a path out with exclude in .claude/workshop.conf, which the user decides"
+  else
+    python3 -I py-gate/scripts/failed-tests.py "$junit" "$log"
   fi
+  echo "full test output: $log"
   return "$rc"
 }
 
