@@ -901,6 +901,52 @@ def test_a_click_anywhere_on_a_new_lock_chip_unlocks(
     assert pump(lambda: ran(locks) == ["unlock"])
 
 
+def test_a_click_on_the_lock_chip_padding_unlocks(
+    voice: Voice, overlay: Shown, below: Below, locks: Path
+) -> None:
+    voice.state("idle", target=LOCKED)
+    assert pump(lambda: overlay.label("lock") == LOCK)
+    _ = pump(lambda: False, timeout=0.3)  # the input region follows a paint
+    left, top, _, bottom = overlay.bounds("pill")
+    badge_left = overlay.bounds("badge")[0]
+    # inside the chip's border, left of its lock: the pill's padding
+    padding = ((left + badge_left) / 2, (top + bottom) / 2)
+    drag(overlay.window, padding, (0, 0))
+    assert pump(lambda: ran(locks) == ["unlock"])
+    assert below.presses() == 0
+
+
+def test_a_refused_lock_while_muted_says_why_then_the_warning_again(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()), muted=True)
+    assert pump(lambda: "Mic silent — muted?" in overlay.label("text"))
+    why = "Can't lock: Ghostty isn't integrated"
+    now_ms = int(time.time() * 1000)
+    voice.record(int(time.time()), muted=True, notice={"text": why, "at": now_ms})
+    assert pump(lambda: why in overlay.label("text"))
+    # nothing more is written: the reason goes, the warning comes back
+    assert pump(lambda: overlay.label("text") == "Mic silent — muted?", timeout=3.0)
+
+
+def test_a_refused_lock_expires_while_finalizing(voice: Voice, overlay: Shown) -> None:
+    voice.record(int(time.time()))
+    voice.event("final", "hello world")
+    assert pump(lambda: overlay.label("text") == "hello world")
+    why = "Can't lock: Ghostty isn't integrated"
+    now_ms = int(time.time() * 1000)
+    voice.state(
+        "transcribing",
+        int(time.time()),
+        target=TARGET,
+        notice={"text": why, "at": now_ms},
+    )
+    assert pump(lambda: overlay.label("status") == "Finalizing…")
+    assert pump(lambda: why in overlay.label("text"))
+    # nothing more is said or written: it goes by itself
+    assert pump(lambda: overlay.label("text") == "hello world", timeout=3.0)
+
+
 def test_a_second_error_gets_its_own_three_seconds(
     voice: Voice, overlay: Shown
 ) -> None:

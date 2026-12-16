@@ -1,7 +1,7 @@
 """voice-overlay: the live dictation pill. Resident: it watches the voice
 tool's state.json and live.jsonl and shows itself while a dictation runs,
-never taking the keyboard; clicks pass through all but its badge, which
-drags it."""
+never taking the keyboard; clicks pass through all but its badge (the
+whole lock chip), which drags it."""
 
 import math
 import os
@@ -289,11 +289,13 @@ class Overlay(Gtk.Application):
             surface.set_input_region(cairo.Region())
         clock = win.get_frame_clock()
         if clock is not None:
-            # clicks reach only the badge, wherever the pill's size puts it
+            # clicks reach only the badge (the whole lock chip), wherever the
+            # pill's size puts it
             _ = clock.connect("after-paint", self._follow_badge)
 
     def _follow_badge(self, _clock: Gdk.FrameClock) -> None:
-        ok, rect = self._badge.compute_bounds(self._win)
+        takes = self._pill if self._pill.has_css_class("chip") else self._badge
+        ok, rect = takes.compute_bounds(self._win)
         surface = self._win.get_surface()
         if not ok or surface is None:
             return
@@ -575,7 +577,8 @@ class Overlay(Gtk.Application):
             self._text.set_markup(escape(state.notice.text))
             return
         aside = self._aside if time.monotonic() < self._aside_until else ""
-        line = "Mic silent — muted?" if self._shown == "muted" else aside
+        # a reason says why a lock was refused: for its time, over the warning
+        line = aside or ("Mic silent — muted?" if self._shown == "muted" else "")
         warning = (
             f'<span foreground="{self._warn_colour}">{escape(line)}</span>'
             if line
@@ -654,10 +657,10 @@ class Overlay(Gtk.Application):
             return GLib.SOURCE_REMOVE
         if self._shown in ("recording", "muted"):
             self._status.set_label(self._elapsed())
-            if self._aside and time.monotonic() >= self._aside_until:
-                self._aside = ""  # its time is up, also with nothing said since
-                if state is not None:
-                    self._set_text(state)
+        if self._aside and time.monotonic() >= self._aside_until:
+            self._aside = ""  # its time is up, also with nothing said since
+            if state is not None:
+                self._set_text(state)
         return GLib.SOURCE_CONTINUE
 
     def _hide(self) -> bool:
