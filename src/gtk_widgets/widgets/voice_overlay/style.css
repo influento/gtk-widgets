@@ -67,6 +67,12 @@
   color: @@LAVENDER@@;
 }
 
+/* one width for either chevron, so the badge keeps its width */
+.expand {
+  min-width: 16px;
+  color: @@OVERLAY1@@;
+}
+
 /* one width for the dot, the spinner and an icon */
 .mark {
   min-width: 16px;

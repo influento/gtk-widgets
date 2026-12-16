@@ -589,16 +589,94 @@ def test_error_shows_its_detail_for_three_seconds(voice: Voice, overlay: Shown) 
     assert time.monotonic() - shown > 2.5
 
 
-def test_long_text_shows_its_last_three_lines(voice: Voice, overlay: Shown) -> None:
+def _lines(overlay: Shown) -> int:
+    text = overlay.widget("text")
+    assert isinstance(text, Gtk.Label)
+    return text.get_layout().get_line_count()
+
+
+def _toggle(overlay: Shown) -> None:
+    """A click on the badge's expand icon."""
+    drag(overlay.window, overlay.centre("expand"), (0, 0))
+
+
+def test_compact_and_expand_one_line_while_talking_and_muted(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    assert pump(lambda: overlay.label("text") == "Listening…")
+    _ = pump(lambda: False, timeout=0.2)
+    height = overlay.bounds("pill")[3] - overlay.bounds("pill")[1]
+    words = [f"word{i}" for i in range(120)]
+    steps = [
+        lambda: voice.event("partial", " ".join(words[:10])),
+        lambda: voice.event("partial", " ".join(words[:60])),
+        lambda: voice.event("final", " ".join(words)),
+        lambda: voice.record(int(time.time()), muted=True),
+        lambda: voice.record(int(time.time())),
+    ]
+    for step in steps:
+        step()
+        _ = pump(lambda: False, timeout=0.3)
+        pill = overlay.bounds("pill")
+        assert pill[3] - pill[1] == height
+        assert _lines(overlay) == 1
+    assert overlay.label("text").endswith("word119")
+    voice.record(int(time.time()), muted=True)
+    # the warning takes the one line in place of the text
+    assert pump(lambda: overlay.label("text") == "Mic silent — muted?")
+
+
+def test_compact_and_expand_the_icon_shows_the_full_text_and_back(
+    voice: Voice, overlay: Shown
+) -> None:
     voice.record(int(time.time()))
     words = [f"word{i}" for i in range(120)]
     voice.event("final", " ".join(words))
     assert pump(lambda: overlay.label("text").endswith("word119"))
-    text = overlay.widget("text")
-    assert isinstance(text, Gtk.Label)
-    # the layout wraps the new text at the next allocation
-    assert pump(lambda: text.get_layout().get_line_count() == 3)
-    assert not overlay.label("text").startswith("word0 ")
+    _ = pump(lambda: False, timeout=0.3)  # the input region follows a paint
+    badge = overlay.bounds("badge")
+    _toggle(overlay)
+    assert pump(lambda: overlay.label("text") == " ".join(words))
+    assert pump(lambda: _lines(overlay) > 1)
+    # it grows upwards; the badge stays where it was, at its width
+    assert overlay.bounds("badge") == badge
+    _toggle(overlay)
+    assert pump(lambda: _lines(overlay) == 1)
+    assert overlay.bounds("badge") == badge
+
+
+def test_compact_and_expand_a_new_dictation_starts_compact(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    voice.event("final", " ".join(f"word{i}" for i in range(120)))
+    assert pump(lambda: overlay.label("text").endswith("word119"))
+    _ = pump(lambda: False, timeout=0.3)
+    _toggle(overlay)
+    assert pump(lambda: _lines(overlay) > 1)
+    voice.state("idle", delivered="pasted", target=TARGET)
+    assert pump(lambda: not overlay.visible)
+    voice.truncate()
+    voice.record(int(time.time()))
+    voice.event("final", " ".join(f"next{i}" for i in range(120)))
+    assert pump(lambda: overlay.label("text").endswith("next119"))
+    assert pump(lambda: _lines(overlay) == 1)
+
+
+def test_compact_and_expand_a_press_on_the_full_text_passes_through(
+    voice: Voice, overlay: Shown, below: Below
+) -> None:
+    voice.record(int(time.time()))
+    voice.event("final", " ".join(f"word{i}" for i in range(120)))
+    assert pump(lambda: overlay.label("text").endswith("word119"))
+    _ = pump(lambda: False, timeout=0.3)
+    _toggle(overlay)
+    assert pump(lambda: _lines(overlay) > 1)
+    _ = pump(lambda: False, timeout=0.3)
+    drag(below, overlay.centre("text"), (0, 0))
+    assert pump(lambda: below.presses() == 1)
+    assert _lines(overlay) > 1  # the press toggled nothing
 
 
 def _swaymsg(*args: str) -> str:

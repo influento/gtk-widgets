@@ -38,7 +38,11 @@ STYLE_CSS = Path(__file__).with_name("style.css")
 # lock chip between dictations shares its left edge, so the lock stays put.
 PILL_WIDTH = 680
 BOTTOM_GAP = 24  # pill above the output's bottom edge, by default
-TEXT_LINES = 3
+# the text's lines: compact, so the pill never grows while it is said
+COMPACT_LINES = 1
+LINE_PX = 20  # .text line-height (style.css)
+# the pill's height beside its text lines: .pill padding and border (style.css)
+PILL_CHROME_V = 2 * 10 + 2
 # fixed slots in the badge: the longest status ("Finalizing…"), a target's name
 STATUS_CHARS = 11
 TARGET_CHARS = 14
@@ -68,6 +72,8 @@ GLYPH_COPIED = "\U000f018f"  # nf-md-content_copy
 GLYPH_LOCK = "\U000f033e"  # nf-md-lock
 GLYPH_UNLOCKED = "\U000f033f"  # nf-md-lock_open
 GLYPH_INFO = "\U000f02fd"  # nf-md-information_outline
+GLYPH_EXPAND = "\U000f0143"  # nf-md-chevron_up: the text grows upwards
+GLYPH_COLLAPSE = "\U000f0140"  # nf-md-chevron_down
 
 
 class Overlay(Gtk.Application):
@@ -101,6 +107,7 @@ class Overlay(Gtk.Application):
         self._error_seen: tuple[int, str] = (0, "")
         self._aside = ""  # a notice's text shown under a dictation's text, until
         self._aside_until = 0.0
+        self._expanded = False  # the whole text, until the next dictation
         self._monitor: Gio.FileMonitor | None = None
 
     @override
@@ -229,10 +236,13 @@ class Overlay(Gtk.Application):
         self._target.set_ellipsize(Pango.EllipsizeMode.END)
         self._target.add_css_class("target")
         self._target.set_cursor_from_name("pointer")
+        self._expand = Gtk.Label(label=GLYPH_EXPAND)
+        self._expand.add_css_class("expand")
+        self._expand.set_cursor_from_name("pointer")
         # at the bottom, beside the newest line: the text grows upwards
         badge = Gtk.Box(spacing=8, valign=Gtk.Align.END)
         badge.add_css_class("badge")
-        for w in (self._lock, self._target, mark, self._status):
+        for w in (self._lock, self._target, mark, self._status, self._expand):
             badge.append(w)
         return badge
 
@@ -343,6 +353,12 @@ class Overlay(Gtk.Application):
             save_position(self._position_file, self._position)
 
     def _on_click(self, x: float, y: float) -> None:
+        point = Graphene.Point()
+        point.x, point.y = x, y
+        if self._expand.get_visible() and _hit(self._expand, self._win, point):
+            self._expanded = not self._expanded
+            self._render()
+            return
         state = self._state
         if state is None or state.target is None or self._shown == "error":
             return  # an error shows no target to lock
@@ -350,11 +366,8 @@ class Overlay(Gtk.Application):
             if state.target.locked:
                 self._run_lock(UNLOCK)  # the chip is the lock
             return
-        point = Graphene.Point()
-        point.x, point.y = x, y
         for widget in (self._lock, self._target):
-            ok, rect = widget.compute_bounds(self._win)
-            if ok and rect.contains_point(point):
+            if _hit(widget, self._win, point):
                 self._run_lock(UNLOCK if state.target.locked else LOCK_SHOWN)
                 return
 
@@ -407,6 +420,7 @@ class Overlay(Gtk.Application):
         ):
             self._started = new.since
             self._aside = ""
+            self._expanded = False
             # a new dictation: voice truncates live.jsonl for it
             self._transcript = Transcript()
             self._tail.rewind()
@@ -468,6 +482,8 @@ class Overlay(Gtk.Application):
         self._text_area.set_visible(not chip)
         self._mark.set_visible(not chip)
         self._status.set_visible(not chip)
+        self._expand.set_visible(not chip)
+        self._expand.set_label(GLYPH_COLLAPSE if self._expanded else GLYPH_EXPAND)
         self._pill.set_size_request(-1 if chip else PILL_WIDTH, -1)
 
     def _show_end(self, state: VoiceState) -> None:
@@ -567,6 +583,11 @@ class Overlay(Gtk.Application):
         # the text takes all the pill leaves beside the badge, at any length
         self._text.set_width_chars(chars)
         self._text.set_max_width_chars(chars)
+        # a message, not the dictation's text: its start, on one line
+        self._text.set_lines(-1 if self._expanded else COMPACT_LINES)
+        self._text.set_ellipsize(
+            Pango.EllipsizeMode.NONE if self._expanded else Pango.EllipsizeMode.END
+        )
         if state.state == "error":
             self._text.set_markup(escape(state.detail or "dictation failed"))
             return
@@ -595,12 +616,16 @@ class Overlay(Gtk.Application):
                 )
             )
             return
+        if warning and not self._expanded:
+            self._text.set_markup(warning)  # in place of the text's line
+            return
         committed = f"{t.committed} " if t.committed and t.draft else t.committed
         # the warning's line counts in the last lines shown
+        lines = self._max_lines() if self._expanded else COMPACT_LINES
         cut = self._tail_start(
-            committed + t.draft + (f"\n{line}" if warning else ""), chars
+            committed + t.draft + (f"\n{line}" if warning else ""), chars, lines
         )
-        self._fade.set_visible(cut > 0)
+        self._fade.set_visible(cut > 0 and lines > 1)
         self._text.set_markup(
             f'<span foreground="{self._text_colour}">{escape(committed[cut:])}</span>'
             f'<span foreground="{self._draft_colour}">'
@@ -620,16 +645,24 @@ class Overlay(Gtk.Application):
         room = (PILL_WIDTH - PILL_CHROME - badge) * Pango.SCALE
         return max(1, room // self._char_width())
 
-    def _tail_start(self, text: str, chars: int) -> int:
-        """Where the last TEXT_LINES lines of text begin, wrapped as the label
-        wraps it."""
+    def _max_lines(self) -> int:
+        """The lines that fit above the pill's bottom edge on the output."""
+        size = self._output_size()
+        if size is None:
+            return COMPACT_LINES
+        room = size[1] - self._pill.get_margin_bottom() - PILL_CHROME_V
+        return max(COMPACT_LINES, room // LINE_PX)
+
+    def _tail_start(self, text: str, chars: int, lines_shown: int) -> int:
+        """Where the last lines_shown lines of text begin, wrapped as the
+        label wraps it."""
         layout = self._text.create_pango_layout(text)
         layout.set_wrap(Pango.WrapMode.WORD)
         layout.set_width(self._char_width() * chars)
         lines = layout.get_line_count()
-        if lines <= TEXT_LINES:
+        if lines <= lines_shown:
             return 0
-        line = layout.get_line_readonly(lines - TEXT_LINES)
+        line = layout.get_line_readonly(lines - lines_shown)
         if line is None:
             return 0
         start = text.encode()[: line.get_start_index()]
@@ -683,6 +716,11 @@ class Overlay(Gtk.Application):
         if self._hide_id:
             _ = GLib.source_remove(self._hide_id)
             self._hide_id = 0
+
+
+def _hit(widget: Gtk.Widget, win: Gtk.Window, point: Graphene.Point) -> bool:
+    ok, rect = widget.compute_bounds(win)
+    return ok and rect.contains_point(point)
 
 
 def _alive(pid: int) -> bool:
