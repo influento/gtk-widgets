@@ -10,6 +10,7 @@ from pathlib import Path
 
 from gtk_widgets.lib.parse import ParseError
 from gtk_widgets.widgets.voice_overlay.live import (
+    Part,
     StreamTail,
     Transcript,
     load_position,
@@ -131,12 +132,75 @@ def test_partial_replaces_the_draft_and_final_joins_the_text() -> None:
     t = Transcript()
     t.apply(Partial("обсуждаем Claude"))
     t.apply(Partial("обсуждаем Claude Code"))
-    assert (t.committed, t.draft) == ("", "обсуждаем Claude Code")
+    assert t.parts == [Part("обсуждаем Claude Code", final=False)]
     t.apply(Final("Обсуждаем Claude Code."))
     t.apply(Partial("и tmux"))
-    assert (t.committed, t.draft) == ("Обсуждаем Claude Code.", "и tmux")
+    assert t.parts == [
+        Part("Обсуждаем Claude Code.", final=True),
+        Part("и tmux", final=False),
+    ]
     t.apply(Final("И tmux."))
-    assert (t.committed, t.draft) == ("Обсуждаем Claude Code. И tmux.", "")
+    assert t.parts == [
+        Part("Обсуждаем Claude Code.", final=True),
+        Part("И tmux.", final=True),
+    ]
+
+
+def test_chunk_a_new_chunks_partial_keeps_the_last_ones_draft() -> None:
+    t = Transcript()
+    t.apply(Partial("обсуждаем Claude Code", chunk=0))
+    t.apply(Partial("и", chunk=1))
+    assert t.parts == [
+        Part("обсуждаем Claude Code", final=False),
+        Part("и", final=False),
+    ]
+
+
+def test_chunk_a_late_final_replaces_its_chunk_in_place() -> None:
+    t = Transcript()
+    t.apply(Partial("обсуждаем Claude Code", chunk=0))
+    t.apply(Partial("и tmux", chunk=1))
+    t.apply(Final("Обсуждаем Claude Code.", chunk=0))
+    assert t.parts == [
+        Part("Обсуждаем Claude Code.", final=True),
+        Part("и tmux", final=False),
+    ]
+    t.apply(Partial("обсуждаем", chunk=0))  # a partial after its final
+    assert t.parts[0] == Part("Обсуждаем Claude Code.", final=True)
+
+
+def test_chunk_an_empty_final_clears_its_partial_only() -> None:
+    t = Transcript()
+    t.apply(Partial("hmm", chunk=0))
+    t.apply(Partial("и tmux", chunk=1))
+    t.apply(Final("", chunk=0))
+    assert t.parts == [Part("и tmux", final=False)]
+    assert not t.has_final
+    t.apply(Final("", chunk=1))
+    assert t.parts == []
+    assert not t.has_final
+
+
+def test_chunk_lines_without_a_chunk_read_as_before(tmp_path: Path) -> None:
+    stream = tmp_path / "live.jsonl"
+    _ = stream.write_text(
+        '{"type": "partial", "text": "one"}\n'
+        '{"type": "final", "text": "One."}\n'
+        '{"type": "partial", "text": "two"}\n'
+        '{"type": "partial", "chunk": 3, "text": "three"}\n'
+    )
+    _, events = StreamTail(stream).read()
+    assert events == [
+        Partial("one"),
+        Final("One."),
+        Partial("two"),
+        Partial("three", chunk=3),
+    ]
+    t = Transcript()
+    for event in events[:3]:
+        t.apply(event)
+    assert t.parts == [Part("One.", final=True), Part("two", final=False)]
+    assert t.has_final
 
 
 def test_tail_reads_only_new_whole_lines_and_skips_bad_ones(tmp_path: Path) -> None:

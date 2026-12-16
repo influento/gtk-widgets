@@ -2,7 +2,7 @@
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from gtk_widgets.lib.files import replace_text
@@ -36,20 +36,46 @@ def read_state(voice_dir: Path) -> VoiceState | ParseError:
         return ParseError(str(e))
 
 
+@dataclass(slots=True, frozen=True)
+class Part:
+    """One chunk's text: its final, or its latest partial until then."""
+
+    text: str
+    final: bool
+
+
 @dataclass(slots=True)
 class Transcript:
-    """Final text so far, and the latest partial after it."""
+    """The dictation's text, one part per chunk in chunk order. voice cuts a
+    chunk and streams the next one's partials while it finalizes the cut
+    one, so a chunk keeps its partial until its own final comes."""
 
-    committed: str = ""
-    draft: str = ""
+    _chunks: dict[int, Part] = field(default_factory=dict[int, Part])
+    # a voice that doesn't number its chunks: the chunk up to the next final
+    _unnumbered: int = 0
+
+    @property
+    def parts(self) -> list[Part]:
+        return [self._chunks[n] for n in sorted(self._chunks) if self._chunks[n].text]
+
+    @property
+    def has_final(self) -> bool:
+        return any(part.final for part in self.parts)
 
     def apply(self, event: Partial | Final) -> None:
         match event:
-            case Partial(text):
-                self.draft = text
-            case Final(text):
-                self.committed = f"{self.committed} {text}".strip()
-                self.draft = ""
+            case Partial(text, chunk):
+                n = self._unnumbered if chunk is None else chunk
+                if not (n in self._chunks and self._chunks[n].final):
+                    self._chunks[n] = Part(text, final=False)
+            case Final(text, chunk):
+                n = self._unnumbered if chunk is None else chunk
+                if chunk is None:
+                    self._unnumbered += 1
+                if text:
+                    self._chunks[n] = Part(text, final=True)
+                else:
+                    _ = self._chunks.pop(n, None)
 
 
 class StreamTail:

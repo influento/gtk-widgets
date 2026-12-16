@@ -51,11 +51,13 @@ class VoiceState:
 @dataclass(slots=True, frozen=True)
 class Partial:
     text: str
+    chunk: int | None = None  # None: a voice that doesn't number its chunks
 
 
 @dataclass(slots=True, frozen=True)
 class Final:
-    text: str
+    text: str  # "": voice dropped the chunk (silence, a failed pass)
+    chunk: int | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -154,15 +156,25 @@ def parse_state(data: object) -> VoiceState | ParseError:
 
 
 def parse_event(data: object) -> Partial | Final | ParseError:
-    """One line of live.jsonl: {"type": "partial"|"final", "text": ...}."""
+    """One line of live.jsonl: {"type": "partial"|"final", "chunk": N,
+    "text": ...}."""
     if not is_object(data):
         return ParseError("not an object")
-    match (as_str(data.get("type"), ".type"), as_str(data.get("text"), ".text")):
-        case ("partial", str() as text):
-            return Partial(text)
-        case ("final", str() as text):
-            return Final(text)
-        case (ParseError() as e, _) | (_, ParseError() as e):
+    chunk = data.get("chunk")
+    match (
+        as_str(data.get("type"), ".type"),
+        as_str(data.get("text"), ".text"),
+        None if chunk is None else as_int(chunk, ".chunk"),
+    ):
+        case ("partial", str() as text, (int() | None) as chunk):
+            return Partial(text, chunk)
+        case ("final", str() as text, (int() | None) as chunk):
+            return Final(text, chunk)
+        case (
+            (ParseError() as e, _, _)
+            | (_, ParseError() as e, _)
+            | (_, _, ParseError() as e)
+        ):
             return e
         case _:
             return ParseError(".type: not partial or final")

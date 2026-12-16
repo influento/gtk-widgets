@@ -498,7 +498,7 @@ class Overlay(Gtk.Application):
                 self._show("copied", GLYPH_COPIED, "Copied", DELIVERED_MS)
             # a voice that doesn't say: it pastes only final text, and
             # goes idle without pasting when it heard no speech
-            case None if self._transcript.committed:
+            case None if self._transcript.has_final:
                 self._show("done", GLYPH_DONE, "Pasted", PASTED_MS)
             case None:
                 self._cancel_hide()
@@ -577,7 +577,7 @@ class Overlay(Gtk.Application):
         self._status.set_label(status)
 
     def _set_text(self, state: VoiceState) -> None:
-        t = self._transcript
+        parts = self._transcript.parts
         self._fade.set_visible(False)
         chars = self._text_chars()
         # the text takes all the pill leaves beside the badge, at any length
@@ -605,7 +605,7 @@ class Overlay(Gtk.Application):
             if line
             else ""
         )
-        if not t.committed and not t.draft:
+        if not parts:
             listening = self._shown in ("recording", "muted")
             self._text.set_markup(
                 warning
@@ -619,19 +619,20 @@ class Overlay(Gtk.Application):
         if warning and not self._expanded:
             self._text.set_markup(warning)  # in place of the text's line
             return
-        committed = f"{t.committed} " if t.committed and t.draft else t.committed
+        text = " ".join(part.text for part in parts)
         # the warning's line counts in the last lines shown
         lines = self._max_lines() if self._expanded else COMPACT_LINES
-        cut = self._tail_start(
-            committed + t.draft + (f"\n{line}" if warning else ""), chars, lines
-        )
+        cut = self._tail_start(text + (f"\n{line}" if warning else ""), chars, lines)
         self._fade.set_visible(cut > 0 and lines > 1)
-        self._text.set_markup(
-            f'<span foreground="{self._text_colour}">{escape(committed[cut:])}</span>'
-            f'<span foreground="{self._draft_colour}">'
-            f"{escape(t.draft[max(0, cut - len(committed)) :])}</span>"
-            + (f"\n{warning}" if warning else "")
-        )
+        spans: list[str] = []
+        start = 0  # of the part's piece in text
+        for i, part in enumerate(parts):
+            piece = f" {part.text}" if i else part.text
+            if shown := piece[max(0, cut - start) :]:
+                colour = self._text_colour if part.final else self._draft_colour
+                spans.append(f'<span foreground="{colour}">{escape(shown)}</span>')
+            start += len(piece)
+        self._text.set_markup("".join(spans) + (f"\n{warning}" if warning else ""))
 
     def _char_width(self) -> int:
         metrics = self._text.get_pango_context().get_metrics(None, None)

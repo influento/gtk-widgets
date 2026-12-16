@@ -78,9 +78,12 @@ class Voice:
     def record(self, since: int, **fields: Field) -> None:
         self.state("recording", since, target=TARGET, **fields)
 
-    def event(self, kind: str, text: str) -> None:
+    def event(self, kind: str, text: str, chunk: int | None = None) -> None:
+        line: dict[str, str | int] = {"type": kind, "text": text}
+        if chunk is not None:
+            line["chunk"] = chunk
         with (self.dir / "live.jsonl").open("a") as f:
-            _ = f.write(json.dumps({"type": kind, "text": text}) + "\n")
+            _ = f.write(json.dumps(line) + "\n")
 
     def truncate(self) -> None:
         _ = (self.dir / "live.jsonl").write_text("")
@@ -481,7 +484,7 @@ def test_no_speech_hides_without_pasted(voice: Voice, overlay: Shown) -> None:
 def test_a_draft_with_no_final_hides_without_pasted(
     voice: Voice, overlay: Shown
 ) -> None:
-    # voice pastes only final text; an empty final never reaches live.jsonl
+    # voice pastes only final text
     voice.record(int(time.time()))
     voice.event("partial", "hmm")
     assert pump(lambda: overlay.label("text") == "hmm")
@@ -677,6 +680,41 @@ def test_compact_and_expand_a_press_on_the_full_text_passes_through(
     drag(below, overlay.centre("text"), (0, 0))
     assert pump(lambda: below.presses() == 1)
     assert _lines(overlay) > 1  # the press toggled nothing
+
+
+def test_chunk_a_new_chunk_keeps_the_last_ones_lines_until_its_final(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    first = " ".join(f"word{i}" for i in range(60))
+    voice.event("partial", first, chunk=0)
+    assert pump(lambda: overlay.label("text").endswith("word59"))
+    _ = pump(lambda: False, timeout=0.3)  # the input region follows a paint
+    _toggle(overlay)
+    assert pump(lambda: _lines(overlay) > 1)
+    lines = _lines(overlay)
+    # voice cut chunk 0 and streams chunk 1 before chunk 0's final is back
+    voice.event("partial", "next", chunk=1)
+    assert pump(lambda: overlay.label("text").endswith("next"))
+    assert overlay.label("text") == f"{first} next"
+    assert _lines(overlay) >= lines  # " next" may wrap to a line of its own
+    final = " ".join(f"Word{i}" for i in range(60)) + "."
+    voice.event("final", final, chunk=0)
+    assert pump(lambda: overlay.label("text") == f"{final} next")
+    assert _lines(overlay) >= lines  # " next" may wrap to a line of its own
+
+
+def test_chunk_an_empty_final_alone_hides_without_pasted(
+    voice: Voice, overlay: Shown
+) -> None:
+    voice.record(int(time.time()))
+    voice.event("final", "", chunk=0)
+    voice.state("transcribing", int(time.time()), target=TARGET)
+    assert pump(lambda: overlay.label("status") == "Finalizing…")
+    statuses: list[str] = []
+    voice.state("idle")
+    assert pump(lambda: statuses.append(overlay.label("status")) or not overlay.visible)
+    assert "Pasted" not in statuses
 
 
 def _swaymsg(*args: str) -> str:
