@@ -1,0 +1,172 @@
+.voice-container {
+  padding: 14px 18px;
+  min-width: 280px;
+}
+
+.voice-title {
+  font-size: 14px;
+  font-weight: bold;
+  color: @@BLUE@@;
+}
+
+.voice-status {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background-color: @@SURFACE0@@;
+  color: @@SUBTEXT1@@;
+}
+
+.voice-status.recording {
+  background-color: @@RED@@;
+  color: @@BASE@@;
+  font-weight: bold;
+}
+
+.voice-status.transcribing {
+  background-color: @@YELLOW@@;
+  color: @@BASE@@;
+  font-weight: bold;
+}
+
+.voice-status.error {
+  background-color: @@ERROR@@;
+  color: @@BASE@@;
+  font-weight: bold;
+}
+
+.voice-status.locked {
+  background-color: @@SURFACE1@@;
+  color: @@ACCENT@@;
+}
+
+separator {
+  background-color: @@SURFACE1@@;
+  min-height: 1px;
+  margin: 2px 0;
+}
+
+.voice-row-label {
+  font-size: 13px;
+  color: @@TEXT@@;
+}
+
+.voice-row-sub {
+  font-size: 11px;
+  color: @@SUBTEXT0@@;
+}
+
+switch.voice-switch {
+  background: @@SURFACE1@@;
+  background-image: none;
+  border: none;
+  border-radius: 10px;
+  min-width: 34px;
+  min-height: 18px;
+  box-shadow: none;
+}
+
+switch.voice-switch:checked {
+  background: @@BLUE@@;
+}
+
+switch.voice-switch > slider {
+  background: @@TEXT@@;
+  border: none;
+  box-shadow: none;
+  min-width: 14px;
+  min-height: 14px;
+  margin: 2px;
+  border-radius: 8px;
+}
+
+switch.voice-switch:checked > slider {
+  background: @@BASE@@;
+}
+
+switch.voice-switch:disabled {
+  background: @@SURFACE0@@;
+}
+
+switch.voice-switch image {
+  color: transparent;
+}
+
+.voice-speaking-box {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background-color: @@SURFACE0@@;
+}
+
+.voice-speaking-icon {
+  font-size: 15px;
+  color: @@GREEN@@;
+}
+
+.voice-speaking-label {
+  font-size: 12px;
+  font-weight: bold;
+  color: @@TEXT@@;
+}
+
+.voice-section {
+  font-size: 11px;
+  font-weight: bold;
+  color: @@SUBTEXT0@@;
+  margin-top: 2px;
+}
+
+.voice-agent-box {
+  padding: 8px 10px;
+  border-radius: 6px;
+  background-color: @@SURFACE0@@;
+}
+
+.voice-agent-window {
+  font-size: 12px;
+  font-weight: bold;
+  color: @@TEXT@@;
+}
+
+.voice-agent-state {
+  font-size: 11px;
+  color: @@YELLOW@@;
+}
+
+.voice-btn {
+  font-size: 11px;
+  font-weight: bold;
+  padding: 4px 10px;
+  border: none;
+  border-radius: 4px;
+  background: @@SURFACE1@@;
+  color: @@TEXT@@;
+  box-shadow: none;
+}
+
+.voice-btn:hover {
+  background: @@SURFACE2@@;
+}
+
+.voice-btn.stop {
+  background: @@RED@@;
+  color: @@BASE@@;
+}
+
+.voice-btn.stop:hover {
+  background: @@MAROON@@;
+}
+
+.voice-btn.lock {
+  background: @@SAPPHIRE@@;
+  color: @@BASE@@;
+}
+
+.voice-btn.lock:hover {
+  background: @@BLUE@@;
+}
+
+.voice-error {
+  font-size: 11px;
+  color: @@ERROR@@;
+}
